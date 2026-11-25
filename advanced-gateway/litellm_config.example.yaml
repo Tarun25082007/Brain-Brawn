@@ -1,0 +1,32 @@
+# Example LiteLLM configuration for optional Phase 2 (cloud-only local router).
+# Copy to litellm_config.yaml and set environment variables before starting LiteLLM.
+# Never commit real API keys or tokens.
+
+litellm_settings:
+  drop_params: true          # Strip unsupported params cleanly across mixed free providers
+  request_timeout: 45        # Fail stalled upstream streams in 45s instead of hanging 2+ mins
+  num_retries: 2
+  allowed_fails: 1
+  cooldown_time: 30
+
+model_list:
+  - model_name: worker-code
+    litellm_params:
+      model: openai/your-free-coder-model
+      api_base: os.environ/UPSTREAM_API_BASE
+      api_key: os.environ/UPSTREAM_API_KEY
+      max_tokens: 4096
+      temperature: 0.1
+      frequency_penalty: 0.2 # Breaks token repetition loops (e.g. .por2/.por3/.por4)
+
+  - model_name: worker-fast
+    litellm_params:
+      model: openai/your-free-fast-model
+      api_base: os.environ/UPSTREAM_API_BASE
+      api_key: os.environ/UPSTREAM_API_KEY
+      max_tokens: 4096
+      temperature: 0.2
+      frequency_penalty: 0.2
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

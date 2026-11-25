@@ -1,0 +1,16 @@
+# Global Brain-vs-Brawn Orchestration
+
+## 1. Blueprint Execution Protocol
+- When the user pastes an Execution Blueprint containing `[CORE]`, `[HYDROGEN]`, `[WORKER-CODE]`, or `[WORKER-FAST]` tags, do **NOT** re-architect or second-guess the blueprint unless there is a concrete compile or runtime error.
+- Execute `[CORE]` / `[HYDROGEN]` steps directly using primary IDE editing tools (and installed IDE plugins when applicable).
+- Dispatch every `[WORKER-CODE]` step via:
+  `python "<BRAIN_BRAWN_DIR>/skills/brawn-worker/worker.py" worker-code "<self-contained-prompt>"`
+- Dispatch every `[WORKER-FAST]` step via:
+  `python "<BRAIN_BRAWN_DIR>/skills/brawn-worker/worker.py" worker-fast "<self-contained-prompt>"`
+  *(For multi-line prompts, prefer `--prompt-file <path>` or `--stdin`.)*
+
+*(If Phase 2 `brawn-worker` is not enabled, execute `[WORKER-CODE]` and `[WORKER-FAST]` steps directly in the primary IDE session.)*
+
+## 2. Automatic Brawn Delegation (Optional Phase 2)
+- When `brawn-worker` is configured, offload bulk CRUD boilerplate, unit test suites (`worker-code`), SQL seed scripts, READMEs, and Mermaid diagrams (`worker-fast`) instead of generating large boilerplate blocks in the main IDE session.
+- **Strict Privacy Guardrail:** Never pass `.env` files, API keys, passwords, or private credentials to `worker.py` or external Browser Brains. Keep sensitive files strictly inside your primary local IDE session.
