@@ -161,9 +161,10 @@ def build_request(
     unchanged (allowing non-``/v1`` versioned gateways to override the path).
     """
     normalized = validate_base_url(base_url)
-    if normalized.endswith("/chat/completions"):
+    parsed_path = urllib.parse.urlparse(normalized).path.rstrip("/")
+    if parsed_path.endswith("/chat/completions"):
         endpoint = normalized
-    elif normalized.endswith("/v1"):
+    elif re.search(r"/v\d+$", parsed_path):
         endpoint = f"{normalized}/chat/completions"
     else:
         endpoint = f"{normalized}/v1/chat/completions"

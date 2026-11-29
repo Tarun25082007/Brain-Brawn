@@ -298,6 +298,18 @@ class TestBrawnWorker(HermeticEnv):
         mock_conn.assert_called_once()
         mock_build_opener.assert_called_once()
 
+    def test_build_request_preserves_non_v1_versioned_path(self) -> None:
+        req = worker.build_request(
+            base_url="https://open.bigmodel.cn/api/paas/v4",
+            api_key=None,
+            model="worker-fast",
+            prompt="hello",
+            temperature=0.2,
+        )
+        self.assertEqual(
+            req.full_url, "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

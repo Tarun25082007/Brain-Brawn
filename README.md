@@ -57,7 +57,7 @@ python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --dry-run --goal "Add 
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `BRAWN_API_BASE` | OpenAI-compatible local gateway base URL (non-`/v1` providers can pass the full `.../chat/completions` URL) | `http://127.0.0.1:4000/v1` |
+| `BRAWN_API_BASE` | OpenAI-compatible base URL (supports `/v1`, versioned paths like `/v4`, or full `/chat/completions` URLs) | `http://127.0.0.1:4000/v1` |
 | `BRAWN_API_KEY` | Bearer token for the local gateway (optional for local Ollama) | Unset |
 | `BRAWN_TIMEOUT` | Request timeout in seconds | `120` |
 | `BRAIN_PACK_DIR` | Override directory for fallback pack files (avoids OneDrive Desktop sync) | `<Desktop_or_cwd>/brain-packs` |
