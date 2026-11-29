@@ -16,6 +16,7 @@ credentials.json
 # Generated context dumps
 brain-context.txt
 brain-packs/
+.brain-packs/
 brain-*.txt
 
 # OS & IDE

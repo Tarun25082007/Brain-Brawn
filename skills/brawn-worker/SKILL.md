@@ -22,10 +22,12 @@ cat prompt.txt | python "<BRAIN_BRAWN_DIR>/skills/brawn-worker/worker.py" worker
 - **`worker-code`**: Multi-file boilerplate, CRUD endpoints/components, refactoring, and unit test suites (`unittest`, `pytest`, `jest`, `junit`).
 - **`worker-fast`**: READMEs, API references, Mermaid architecture diagrams, SQL seed scripts, and concise summaries.
 
-## Environment Variables
-- `BRAWN_API_BASE` (default: `http://127.0.0.1:4000/v1`)
+## Environment Variables & Flags
+- `BRAWN_API_BASE` (default: `http://127.0.0.1:4000/v1`; non-`/v1` gateways can pass the full `.../chat/completions` URL)
 - `BRAWN_API_KEY` (optional for local Ollama; required if your gateway enforces auth)
-- `BRAWN_TIMEOUT` (default: `120` seconds)
+- `BRAWN_TIMEOUT` (default: `120` seconds; override per call with `--timeout <seconds>` — increase for CPU-only local models)
+- Alias validation: aliases must match `^[A-Za-z0-9._:/-]{1,64}$`.
+- Truncation warning: `worker.py` warns on `stderr` if `finish_reason=length`.
 
 ## Execution Rules
 1. **Strict Privacy Rule:** Never pass `.env` files, API keys, passwords, or private credentials to `worker-code` or `worker-fast`. `worker.py` runs a pre-flight secret scanner and blocks obvious secrets unless `--allow-secrets` is passed.

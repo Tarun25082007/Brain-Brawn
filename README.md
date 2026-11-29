@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart LR
-    A["File Scout<br/>(pack-for-brain)"] --> B["scripts/pack_brain.py<br/>(Strip secrets + 65K guardrail)"]
+    A["File Scout<br/>(pack-for-brain)"] --> B["scripts/pack_brain.py<br/>(Budget & secret guardrails)"]
     B -->|--dry-run| H["Preview Summary<br/>(Files, skipped & tokens)"]
     B --> C["External Brain<br/>(Claude / Gemini / DeepSeek / GLM / Kimi)"]
     C --> D["Execution Blueprint<br/>([CORE] / [HYDROGEN] / [WORKER-*])"]
@@ -42,9 +42,9 @@ python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --goal "Add rate limit
 python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --dry-run --goal "Add rate limiting to login" src\auth.py
 ```
 
-- **Preview (`--dry-run`):** Prints matched file count, skipped files (`exceeds_max_bytes` / `unreadable_or_binary`), and estimated token count without modifying the clipboard or writing `brain-context.txt`.
+- **Preview (`--dry-run`):** Prints matched file count, skipped files (`exceeds_max_bytes` / `unreadable_or_binary`), and estimated token count without modifying the clipboard or writing `brain-packs/brain-<repo>[-<tag>]-<timestamp>.txt`.
 
-- **Under ~65K tokens:** Copied straight to your system clipboard (`pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux, `clip` UTF-16LE / PowerShell `Set-Clipboard` on Windows).
+- **Under `--clipboard-chars` (default `30000` chars / ~7.5K tokens) and `--target` (`neon` 220 KB / ~55K tokens default):** Copied straight to your system clipboard (`pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux, `clip` UTF-16LE / PowerShell `Set-Clipboard` on Windows).
 - **Over `--clipboard-chars` (default `30000`, or `--no-clipboard` / `--split`):** Safely written to `<Desktop_or_cwd>/brain-packs/brain-<repo>[-<tag>]-<YYYYMMDD-HHMMSS>.txt` (or `--out`).
 
 ### 2. Route to Your External Brain & Execute
@@ -57,15 +57,17 @@ python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --dry-run --goal "Add 
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `BRAWN_API_BASE` | OpenAI-compatible local gateway base URL | `http://127.0.0.1:4000/v1` |
+| `BRAWN_API_BASE` | OpenAI-compatible local gateway base URL (non-`/v1` providers can pass the full `.../chat/completions` URL) | `http://127.0.0.1:4000/v1` |
 | `BRAWN_API_KEY` | Bearer token for the local gateway (optional for local Ollama) | Unset |
 | `BRAWN_TIMEOUT` | Request timeout in seconds | `120` |
+| `BRAIN_PACK_DIR` | Override directory for fallback pack files (avoids OneDrive Desktop sync) | `<Desktop_or_cwd>/brain-packs` |
+| `BRAIN_BRAWN_DIR` | Local clone path for Brain & Brawn scripts and skills | Repo root |
 
 ## Security & Privacy
 
 `brain-and-brawn` enforces a two-layer defense against credential leaks:
 
-1. **Packer Secret Stripping & Inline Redaction (`scripts/pack_brain.py`):** Automatically ignores `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `*secret*`, `*credentials*`, lockfiles, and binary assets, and redacts inline `PRIVATE KEY`, `sk-...`, `AIza...`, `AKIA...`, `AWS_SECRET`, `gh[pousr]_...`, and database URI (`mongodb`/`postgres`/`mysql`/`redis`/`amqp`) credentials before anything reaches your clipboard or `brain-context.txt`.
+1. **Packer Secret Stripping & Inline Redaction (`scripts/pack_brain.py`):** Automatically ignores `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `*secret*`, `*credentials*`, lockfiles, and binary assets, and redacts inline `PRIVATE KEY`, `sk-...`, `AIza...`, `AKIA...`, `AWS_SECRET`, `gh[pousr]_...`, and database URI (`mongodb`/`postgres`/`mysql`/`redis`/`amqp`) credentials before anything reaches your clipboard or `brain-packs/brain-<repo>[-<tag>]-<timestamp>.txt`.
 2. **Pre-Flight Scanner (`skills/brawn-worker/worker.py`):** Scans prompts for `PRIVATE KEY`, `sk-...`, `AIza...`, `AKIA...`, `AWS_SECRET`, `gh[pousr]_...`, and database URI patterns and blocks execution unless `--allow-secrets` is explicitly passed.
 
 ## CLI Reference
@@ -101,6 +103,7 @@ python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --dry-run --goal "Add 
 | `--stdin` | Read the prompt from standard input |
 | `--temperature` | Sampling temperature between `0.0` and `2.0` (default: `0.2`) |
 | `--allow-secrets` | Bypass the pre-flight secret scanner |
+| `--timeout` | Request timeout in seconds (overrides `BRAWN_TIMEOUT`) |
 
 ## Running Tests
 

@@ -20,18 +20,41 @@ DEFAULT_TIMEOUT = 120
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
     ("openai_or_gateway_sk", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
+    ("stripe_live_key", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b")),
+    ("slack_token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b")),
+    ("github_fine_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
+    ("sendgrid_key", re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b")),
+    ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("aws_secret_env", re.compile(r"\bAWS_SECRET(?:_ACCESS_KEY)?\s*[:=]\s*\S+")),
+    ("aws_secret_env", re.compile(r"(?i)\bAWS_SECRET(?:_ACCESS_KEY)?\s*[:=]\s*\S+")),
     ("github_pat", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
-    ("database_uri", re.compile(r"""\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqp)://[^:\s]+:[^@\s]+@[^\s"'`]+""")),
+    ("database_uri", re.compile(r"""\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqp)://(?:[^:\s@]+:[^@\s]+|:[^@\s]+)@[^\s"'`]+""")),
     (
         "inline_secret_assignment",
         re.compile(
-            r"""(?i)\b(?:api_key|secret_key|client_secret|password|passwd|auth_token|access_token)\s*[:=]\s*(["'])[^"'\r\n]{8,}\1"""
+            r"""(?i)(?<![A-Za-z0-9_])(["']?)[A-Z0-9_]*(?:api_key|secret_key|client_secret|password|passwd|auth_token|access_token)\1\s*[:=]\s*(["'])[^"'\r\n]{8,}\2"""
         ),
     ),
+    (
+        "env_unquoted_assignment",
+        re.compile(r"""(?m)^[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD)\s*=\s*[^\s"'#][^\s#]{7,}"""),
+    ),
 ]
+
+ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def validate_alias(alias: str) -> str:
+    """Validate model alias format."""
+    cleaned = alias.strip()
+    if not ALIAS_PATTERN.match(cleaned):
+        raise ValueError(
+            f"Invalid model alias '{alias}': must match ^[A-Za-z0-9._:/-]{{1,64}}$."
+        )
+    return cleaned
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -73,16 +96,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Bypass the pre-flight secret scanner",
     )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Request timeout in seconds (overrides BRAWN_TIMEOUT)",
+    )
     args = parser.parse_intermixed_args(argv)
     if not (0.0 <= args.temperature <= 2.0):
         parser.error("--temperature must be between 0.0 and 2.0")
+    if args.timeout is not None and args.timeout < 1:
+        parser.error("--timeout must be a positive integer (>= 1)")
     return args
 
 
 def load_prompt(args: argparse.Namespace) -> str:
     """Load prompt text from --prompt-file, --stdin, '-', or positional argument."""
     if args.prompt_file is not None:
-        return args.prompt_file.read_text(encoding="utf-8")
+        try:
+            return args.prompt_file.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"Could not decode --prompt-file '{args.prompt_file}' as UTF-8 "
+                f"(if created in PowerShell 5, re-save as UTF-8 instead of UTF-16LE): {exc}"
+            ) from exc
     if args.stdin or args.prompt == "-":
         return sys.stdin.read()
     if args.prompt is not None:
@@ -117,7 +154,12 @@ def build_request(
     prompt: str,
     temperature: float,
 ) -> urllib.request.Request:
-    """Build an OpenAI-compatible chat completions Request."""
+    """Build an OpenAI-compatible chat completions Request.
+
+    Appends ``/v1/chat/completions`` for bare hosts/roots, ``/chat/completions``
+    for ``/v1`` URLs, and passes full ``.../chat/completions`` URLs through
+    unchanged (allowing non-``/v1`` versioned gateways to override the path).
+    """
     normalized = validate_base_url(base_url)
     if normalized.endswith("/chat/completions"):
         endpoint = normalized
@@ -171,8 +213,54 @@ def extract_message_content(payload: dict[str, object]) -> str:
     return content
 
 
-def call_gateway(req: urllib.request.Request, timeout: int) -> str:
-    """Fast-fail TCP check (1.5s, unless proxy configured) then execute HTTP request and return message content."""
+def extract_finish_reason(payload: dict[str, object]) -> str | None:
+    """Extract finish_reason from choices[0] if present."""
+    if not isinstance(payload, dict):
+        return None
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first = choices[0]
+    if not isinstance(first, dict):
+        return None
+    reason = first.get("finish_reason")
+    return reason if isinstance(reason, str) else None
+
+
+def classify_network_error(exc: BaseException) -> str:
+    """Classify a network exception as 'timeout' or 'unreachable'."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(exc, urllib.error.URLError) and isinstance(
+        exc.reason, (TimeoutError, socket.timeout)
+    ):
+        return "timeout"
+    if "timed out" in str(exc).lower():
+        return "timeout"
+    return "unreachable"
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    lower = hostname.lower()
+    return lower in LOOPBACK_HOSTS or lower.startswith("127.")
+
+
+def _ensure_loopback_no_proxy() -> None:
+    existing = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    items = [item.strip() for item in existing.split(",") if item.strip()]
+    changed = False
+    for host in ("127.0.0.1", "localhost", "::1"):
+        if host not in items:
+            items.append(host)
+            changed = True
+    if changed:
+        os.environ["NO_PROXY"] = ",".join(items)
+
+
+def call_gateway_ex(req: urllib.request.Request, timeout: int) -> tuple[str, str | None]:
+    """Execute gateway request and return (content, finish_reason)."""
     has_proxy = bool(
         os.environ.get("HTTP_PROXY")
         or os.environ.get("HTTPS_PROXY")
@@ -180,22 +268,44 @@ def call_gateway(req: urllib.request.Request, timeout: int) -> str:
         or os.environ.get("https_proxy")
     )
     parsed = urllib.parse.urlparse(req.full_url)
-    if parsed.hostname and not has_proxy:
+    is_loopback = _is_loopback_host(parsed.hostname)
+    if is_loopback:
+        _ensure_loopback_no_proxy()
+
+    if parsed.hostname and (is_loopback or not has_proxy):
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         with socket.create_connection((parsed.hostname, port), timeout=min(1.5, float(timeout))):
             pass
 
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    if is_loopback and has_proxy:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        resp_ctx = opener.open(req, timeout=timeout)
+    else:
+        resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+
+    with resp_ctx as resp:
         data = json.loads(resp.read().decode("utf-8"))
-        return extract_message_content(data)
+        return extract_message_content(data), extract_finish_reason(data)
+
+
+def call_gateway(req: urllib.request.Request, timeout: int) -> str:
+    """Fast-fail TCP check (1.5s, unless non-loopback proxy configured) then execute HTTP request."""
+    content, _ = call_gateway_ex(req, timeout=timeout)
+    return content
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for Brawn worker."""
     args = parse_args(argv)
     try:
+        alias = validate_alias(args.alias)
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
         prompt = load_prompt(args)
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         print(f"Error reading prompt: {exc}", file=sys.stderr)
         return 1
     if not prompt.strip():
@@ -214,16 +324,21 @@ def main(argv: list[str] | None = None) -> int:
 
     base_url = os.environ.get("BRAWN_API_BASE", DEFAULT_API_BASE)
     api_key = os.environ.get("BRAWN_API_KEY")
-    timeout = parse_timeout(os.environ.get("BRAWN_TIMEOUT"))
+    timeout = args.timeout if args.timeout is not None else parse_timeout(os.environ.get("BRAWN_TIMEOUT"))
 
     try:
-        req = build_request(base_url, api_key, args.alias, prompt, args.temperature)
+        req = build_request(base_url, api_key, alias, prompt, args.temperature)
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 1
 
     try:
-        content = call_gateway(req, timeout=timeout)
+        content, finish_reason = call_gateway_ex(req, timeout=timeout)
+        if finish_reason == "length":
+            print(
+                "Warning: gateway response truncated (finish_reason=length).",
+                file=sys.stderr,
+            )
         print(content)
         return 0
     except (json.JSONDecodeError, ValueError) as exc:
@@ -234,15 +349,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Gateway HTTP {exc.code} from {req.full_url}: {body}", file=sys.stderr)
         return 1
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        print(
-            f"Gateway unreachable at {req.full_url} ({exc}). "
-            "Start your local gateway (e.g., LiteLLM or Ollama) or set BRAWN_API_BASE.",
-            file=sys.stderr,
-        )
+        if classify_network_error(exc) == "timeout":
+            print(
+                f"Gateway request timed out at {req.full_url} after {timeout}s ({exc}). "
+                "Increase --timeout or BRAWN_TIMEOUT for slow local models.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Gateway unreachable at {req.full_url} ({exc}). "
+                "Start your local gateway (e.g., LiteLLM or Ollama) or set BRAWN_API_BASE.",
+                file=sys.stderr,
+            )
         return 1
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main())

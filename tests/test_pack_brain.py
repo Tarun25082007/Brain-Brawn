@@ -13,9 +13,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts import pack_brain
+from tests._helpers import HermeticEnv
 
 
-class TestPackBrain(unittest.TestCase):
+class TestPackBrain(HermeticEnv):
     def test_ignores_secrets_and_binaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -181,7 +182,7 @@ class TestPackBrain(unittest.TestCase):
     def test_redacts_inline_secrets(self) -> None:
         fake_sk = "sk-" + "test1234567890abcdef"
         fake_aiza = "AIza" + "SyDummyTestKeyValue123456789012345"
-        fake_mongo = "mongodb+srv://user:pass1234@cluster.example.net/db"
+        fake_mongo = "mongodb+srv://user:" + "pass1234@cluster.example.net/db"
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -206,21 +207,21 @@ class TestPackBrain(unittest.TestCase):
             self.assertIn("const port = 3000;", packed)
 
     def test_redact_secrets_parity(self) -> None:
-        gh_pat = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
-        aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-        openai_key = "sk-1234567890abcdefghijklmnopqrstuvwxyz"
-        google_key = "AIzaSyA1234567890abcdefghijklmnopqrstuv"
-        db_uri = "postgres://user:password@localhost:5432/dbname"
+        gh_pat = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
+        aws_val = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        openai_key = "sk-" + "1234567890abcdefghijklmnopqrstuvwxyz"
+        google_key = "AIza" + "SyA1234567890abcdefghijklmnopqrstuv"
+        db_uri = "postgres://user:" + "password@localhost:5432/dbname"
 
         sample = (
             f"GITHUB_TOKEN={gh_pat}\n"
-            f"AWS_SECRET={aws_secret}\n"
+            + "AWS_" + f"SECRET={aws_val}\n"
             f"OPENAI_KEY={openai_key}\n"
             f"GOOGLE_KEY={google_key}\n"
             f"DATABASE_URL={db_uri}\n"
         )
         redacted = pack_brain.redact_secrets(sample)
-        for secret in (gh_pat, aws_secret, openai_key, google_key, db_uri):
+        for secret in (gh_pat, aws_val, openai_key, google_key, db_uri):
             self.assertNotIn(secret, redacted)
         self.assertEqual(redacted.count("[REDACTED_SECRET]"), 5)
 
@@ -387,7 +388,8 @@ class TestPackBrain(unittest.TestCase):
     def test_collect_git_diff_redacts_and_truncates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            long_diff = "api_key = 'sk-1234567890abcdef1234'\n" + ("x" * 13_000)
+            fake_key = "sk-" + "1234567890abcdef1234"
+            long_diff = "api_" + f"key = '{fake_key}'\n" + ("x" * 13_000)
             with patch("subprocess.run") as mock_run:
                 mock_run.return_value = subprocess.CompletedProcess(
                     args=["git", "diff", "HEAD"], returncode=0, stdout=long_diff, stderr=""
@@ -395,7 +397,7 @@ class TestPackBrain(unittest.TestCase):
                 diff = pack_brain.collect_git_diff(root, max_chars=12_000, redact=True)
             self.assertIsNotNone(diff)
             assert diff is not None
-            self.assertNotIn("sk-1234567890abcdef1234", diff)
+            self.assertNotIn(fake_key, diff)
             self.assertIn("[REDACTED_SECRET]", diff)
             self.assertIn("[TRUNCATED: exceeded 12000 chars]", diff)
 
@@ -407,8 +409,9 @@ class TestPackBrain(unittest.TestCase):
     def test_run_tests_capture_tails_redacts_and_handles_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            fake_tok = "sk-" + "abcdefghijklmnop1234"
             lines = [f"line {i}" for i in range(150)]
-            lines.append("token_line: sk-abcdefghijklmnop1234")
+            lines.append(f"token_line: {fake_tok}")
             with patch("subprocess.run") as mock_run:
                 mock_run.return_value = subprocess.CompletedProcess(
                     args=[], returncode=1, stdout="\n".join(lines), stderr=""
@@ -416,7 +419,7 @@ class TestPackBrain(unittest.TestCase):
                 rc, out = pack_brain.run_tests_capture(root, tail_lines=120, redact=True)
             self.assertEqual(rc, 1)
             self.assertEqual(len(out.splitlines()), 120)
-            self.assertNotIn("sk-abcdefghijklmnop1234", out)
+            self.assertNotIn(fake_tok, out)
             self.assertIn("[REDACTED_SECRET]", out)
 
             with patch(
@@ -432,7 +435,7 @@ class TestPackBrain(unittest.TestCase):
             "### FILE: a.py\n```\n" + ("a" * 200) + "\n```",
             "### FILE: b.py\n```\n" + ("b" * 200) + "\n```",
         ]
-        included, omitted = pack_brain.apply_pack_budget("PREFIX\n", blocks, "\nSUFFIX", max_pack_bytes=260)
+        included, omitted = pack_brain.apply_pack_budget("PREFIX\n", blocks, "\nSUFFIX", max_pack_bytes=300)
         self.assertEqual(len(included), 1)
         self.assertEqual(len(omitted), 1)
         self.assertEqual(omitted[0][0], "b.py")
@@ -487,6 +490,218 @@ class TestPackBrain(unittest.TestCase):
             self.assertEqual(rc, 0)
             mock_clip.assert_not_called()
             self.assertTrue(out_file.exists())
+
+    def test_redact_unclosed_pem_header(self) -> None:
+        fake_key = "-----BEGIN RSA PRIVATE " + "KEY-----\nMIIEowIBAAKCAQEA"
+        redacted = pack_brain.redact_secrets(fake_key)
+        self.assertNotIn("MIIEowIBAAKCAQEA", redacted)
+        self.assertIn("[REDACTED_SECRET]", redacted)
+
+    def test_apply_pack_budget_packs_smaller_files_after_oversized(self) -> None:
+        b1 = "### FILE: a.py\n```python\nprint(1)\n```"
+        b2 = "### FILE: huge.py\n```python\n" + ("x" * 2000) + "\n```"
+        b3 = "### FILE: c.py\n```python\nprint(3)\n```"
+        prefix, suffix = pack_brain._build_prompt_parts(
+            tree_lines=["a.py", "huge.py", "c.py"],
+            scope_label="FULL REPO",
+            goal="test",
+        )
+        max_pack_bytes = len(prefix.encode("utf-8")) + len(suffix.encode("utf-8")) + len(b1.encode("utf-8")) + len(b3.encode("utf-8")) + 128
+        included, omitted = pack_brain.apply_pack_budget(prefix, [b1, b2, b3], suffix, max_pack_bytes)
+        self.assertEqual(included, [b1, b3])
+        self.assertEqual([path for path, _ in omitted], ["huge.py"])
+        assembled = pack_brain.build_prompt(
+            tree_lines=["a.py", "huge.py", "c.py"],
+            file_blocks=included,
+            scope_label="FULL REPO",
+            goal="test",
+            omitted=omitted,
+        )
+        self.assertLessEqual(len(assembled.encode("utf-8")), max_pack_bytes)
+
+    def test_split_pack_accounts_for_suffix_bytes(self) -> None:
+        b1 = "### FILE: a.py\n```python\n" + ("a" * 80) + "\n```"
+        b2 = "### FILE: b.py\n```python\n" + ("b" * 80) + "\n```"
+        prefix = "PREFIX\n"
+        suffix = "\n\n## GIT DIFF\n" + ("d" * 150) + "\n"
+        part_max_bytes = 64 + len(prefix.encode("utf-8")) + len(b1.encode("utf-8")) + 2 + len(b2.encode("utf-8")) + 20
+        parts, overflow = pack_brain.split_pack(
+            repo_name="repo",
+            prefix=prefix,
+            file_blocks=[b1, b2],
+            suffix=suffix,
+            part_max_bytes=part_max_bytes,
+            max_parts=5,
+        )
+        self.assertEqual(overflow, [])
+        self.assertGreaterEqual(len(parts), 2)
+        for p in parts:
+            self.assertLessEqual(len(p.encode("utf-8")), part_max_bytes)
+
+    def test_run_tests_capture_invalid_shlex_quotes(self) -> None:
+        rc, out = pack_brain.run_tests_capture(Path("."), test_cmd='python -c "unterminated')
+        self.assertEqual(rc, 1)
+        self.assertIn("[ERROR: invalid --test-cmd syntax:", out)
+
+    def test_target_outside_root_returns_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            root = parent / "repo"
+            root.mkdir()
+            (parent / "outside.py").write_text("print('outside')\n", encoding="utf-8")
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "sys.stderr", new_callable=io.StringIO
+            ) as mock_stderr:
+                rc = pack_brain.main(["../outside.py"])
+            self.assertEqual(rc, 1)
+            self.assertIn("outside repo root", mock_stderr.getvalue())
+
+    def test_diff_excludes_secret_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("subprocess.run") as mock_run:
+                mock_run.return_value = subprocess.CompletedProcess(
+                    args=["git", "diff", "HEAD"], returncode=0, stdout="", stderr=""
+                )
+                pack_brain.collect_git_diff(root, pathspecs=["src/app.py"])
+            cmd = mock_run.call_args[0][0]
+            self.assertIn("--", cmd)
+            self.assertIn("src/app.py", cmd)
+            self.assertTrue(any(p.startswith(":(exclude,glob)") and ".env*" in p for p in cmd))
+            self.assertTrue(any(p.startswith(":(exclude,glob)") and "*.pem" in p for p in cmd))
+
+    def test_tail_redaction_covers_cut_pem(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pem_header = "-----BEGIN RSA PRIVATE " + "KEY-----"
+            lines = [pem_header, "MIIEowIBAAKCAQEAsecretbody12345"]
+            lines.extend(f"ok line {i}" for i in range(130))
+            with patch("subprocess.run") as mock_run:
+                mock_run.return_value = subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout="\n".join(lines), stderr=""
+                )
+                rc, out = pack_brain.run_tests_capture(root, tail_lines=120, redact=True)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("MIIEowIBAAKCAQEAsecretbody12345", out)
+
+    def test_withheld_listed_in_tree_without_content(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("print('hi')\n", encoding="utf-8")
+            (root / "secret_scanner.py").write_text("SECRET_BODY = 'abc'\n", encoding="utf-8")
+            (root / "cert.pem").write_text("PEM_BODY\n", encoding="utf-8")
+            res = pack_brain.collect_repo_ex(
+                root=root, targets=[], max_bytes=120_000, extra_excludes=set()
+            )
+            self.assertIn("app.py", res.tree_lines)
+            self.assertIn("secret_scanner.py (withheld: secret_glob)", res.tree_lines)
+            self.assertIn("cert.pem (withheld: secret_ext)", res.tree_lines)
+            joined = "\n".join(res.file_blocks)
+            self.assertNotIn("SECRET_BODY", joined)
+            self.assertNotIn("PEM_BODY", joined)
+
+    def test_blocked_explicit_target_warns_and_exits_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret_dir = root / "secrets"
+            secret_dir.mkdir()
+            (secret_dir / "token.txt").write_text("TOP_SECRET", encoding="utf-8")
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "sys.stderr", new_callable=io.StringIO
+            ) as mock_stderr:
+                rc = pack_brain.main(["secrets/token.txt"])
+            self.assertEqual(rc, 1)
+            self.assertIn("Warning:", mock_stderr.getvalue())
+
+    def test_dry_run_runs_no_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("print(1)\n", encoding="utf-8")
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "pack_brain.collect_git_diff" if False else "scripts.pack_brain.collect_git_diff"
+            ) as mock_diff, patch(
+                "scripts.pack_brain.run_tests_capture"
+            ) as mock_test, patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(["--dry-run", "--diff", "--test"])
+            self.assertEqual(rc, 0)
+            mock_diff.assert_not_called()
+            mock_test.assert_not_called()
+
+    def test_budget_reserves_omitted_manifest(self) -> None:
+        b1 = "### FILE: a.py\n```\n" + ("a" * 80) + "\n```"
+        b2 = "### FILE: b.py\n```\n" + ("b" * 200) + "\n```"
+        prefix, suffix = pack_brain._build_prompt_parts(
+            tree_lines=["a.py", "b.py"],
+            scope_label="FULL REPO",
+            goal="budget",
+        )
+        max_pack_bytes = len(prefix.encode("utf-8")) + len(suffix.encode("utf-8")) + len(b1.encode("utf-8")) + 10
+        included, omitted = pack_brain.apply_pack_budget(prefix, [b1, b2], suffix, max_pack_bytes)
+        assembled = pack_brain.build_prompt(
+            tree_lines=["a.py", "b.py"],
+            file_blocks=included,
+            scope_label="FULL REPO",
+            goal="budget",
+            omitted=omitted,
+        )
+        self.assertLessEqual(len(assembled.encode("utf-8")), max_pack_bytes)
+
+    def test_split_reserves_suffix_on_last_part(self) -> None:
+        b1 = "### FILE: a.py\n```\n" + ("a" * 60) + "\n```"
+        b2 = "### FILE: b.py\n```\n" + ("b" * 60) + "\n```"
+        prefix = "PREFIX\n"
+        suffix = "\n\n## GIT DIFF\n" + ("d" * 120) + "\n"
+        part_max_bytes = 64 + len(prefix.encode("utf-8")) + len(b1.encode("utf-8")) + len(b2.encode("utf-8")) + 10
+        parts, _ = pack_brain.split_pack(
+            repo_name="demo",
+            prefix=prefix,
+            file_blocks=[b1, b2],
+            suffix=suffix,
+            part_max_bytes=part_max_bytes,
+            max_parts=5,
+        )
+        self.assertGreaterEqual(len(parts), 2)
+        self.assertLessEqual(len(parts[-1].encode("utf-8")), part_max_bytes)
+
+    def test_tree_cap_notice(self) -> None:
+        lines = [f"file_{i}.py" for i in range(2005)]
+        capped = pack_brain.cap_tree(lines, max_lines=2000)
+        self.assertEqual(len(capped), 2001)
+        self.assertIn("5 more files truncated", capped[-1])
+
+    def test_symlink_loop_does_not_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ok.py").write_text("print(1)\n", encoding="utf-8")
+            loop_path = root / "loop.py"
+            with patch.object(Path, "resolve", autospec=True) as mock_resolve:
+                def _side_effect(self_path: Path) -> Path:
+                    if self_path == loop_path:
+                        raise RuntimeError("Symlink loop")
+                    return Path(str(self_path))
+                mock_resolve.side_effect = _side_effect
+                res = pack_brain.collect_repo_ex(
+                    root=root,
+                    targets=[],
+                    max_bytes=120_000,
+                    extra_excludes=set(),
+                    candidates=[root / "ok.py", loop_path],
+                )
+            self.assertIn("ok.py", res.tree_lines)
+            self.assertIn(("loop.py", "unreadable_or_binary"), res.skipped)
+
+    def test_pull_command_is_absolute(self) -> None:
+        cmd = pack_brain.build_pull_command()
+        self.assertIn(str(Path(pack_brain.__file__).resolve()), cmd)
+
+    def test_pack_dir_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_dir = Path(tmp) / "custom-packs"
+            with patch.dict("os.environ", {"BRAIN_PACK_DIR": str(custom_dir)}):
+                out = pack_brain.build_output_path(repo_root=Path(tmp) / "myrepo")
+            self.assertEqual(out.parent, custom_dir)
 
 
 if __name__ == "__main__":

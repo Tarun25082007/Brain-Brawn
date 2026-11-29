@@ -17,7 +17,7 @@ description: Read-only file scout that locates the minimal set of relevant files
    ```bash
    python "<BRAIN_BRAWN_DIR>/scripts/pack_brain.py" --target neon --tag auth-fix --goal "<user's exact request>" --files <file1> <file2> ...
    ```
-   *(Replace `<BRAIN_BRAWN_DIR>` with your local clone path or `~/.gemini/config/skills/pack-for-brain` if installed globally.)*
+   *(Set `BRAIN_BRAWN_DIR` or replace `<BRAIN_BRAWN_DIR>` with your local clone path, e.g. `~/.gemini/config/skills/pack-for-brain` if installed globally.)*
 
 ## Route 3 Context Pull Flags
 - `--files <paths...>`: Explicit files/folders to pack (merges cleanly with positional targets).
@@ -29,5 +29,5 @@ description: Read-only file scout that locates the minimal set of relevant files
 
 ## 3-Step Route 3 Context Pull Loop
 1. Pack initial minimal files with `--target neon --tag <slug> --goal "<goal>" --files <paths>`.
-2. If Brain responds with a 1-line `python scripts/pack_brain.py --files ... [--diff] [--test] --goal "..."` command instead of a blueprint, run that exact command.
+2. If Brain responds with a 1-line `python "<BRAIN_BRAWN_DIR>/scripts/pack_brain.py" --files ... [--diff] [--test] --goal "..."` command instead of a blueprint, run that exact command.
 3. Paste the updated pack back to Brain to receive the final Execution Blueprint.
