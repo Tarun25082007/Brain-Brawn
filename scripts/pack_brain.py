@@ -190,14 +190,20 @@ def make_safe_fence(content: str, min_len: int = 3) -> str:
 
 
 def is_ignored_file(
-    path: Path, extra_excludes: set[str], root: Path | None = None
+    path: Path,
+    extra_excludes: set[str],
+    root: Path | None = None,
+    root_resolved: Path | None = None,
+    path_resolved: Path | None = None,
 ) -> bool:
     """Return True if path or any repo-relative parent dir is a secret, lockfile, binary, or excluded."""
     rel_path = path
     check_parents = True
-    if root is not None:
+    if root is not None or root_resolved is not None:
         try:
-            rel_path = path.resolve().relative_to(root.resolve())
+            r_res = root_resolved if root_resolved is not None else root.resolve()  # type: ignore[union-attr]
+            p_res = path_resolved if path_resolved is not None else path.resolve()
+            rel_path = p_res.relative_to(r_res)
         except ValueError:
             rel_path = path
             check_parents = False
@@ -265,22 +271,22 @@ def collect_repo(
             rel_posix = rel_path.as_posix()
             full_path = Path(dirpath) / filename
 
-            if is_ignored_file(full_path, extra_excludes, root=root):
+            if is_ignored_file(full_path, extra_excludes, root_resolved=root_resolved):
                 continue
 
-            if full_path.is_symlink():
-                try:
-                    resolved_target = full_path.resolve()
-                except OSError:
-                    skipped.append((rel_posix, "unreadable_or_binary"))
-                    continue
-                if not resolved_target.is_relative_to(root_resolved):
-                    skipped.append((rel_posix, "symlink_outside_root"))
-                    continue
+            try:
+                resolved_target = full_path.resolve()
+            except OSError:
+                skipped.append((rel_posix, "unreadable_or_binary"))
+                continue
+
+            if full_path.is_symlink() and not resolved_target.is_relative_to(root_resolved):
+                skipped.append((rel_posix, "symlink_outside_root"))
+                continue
 
             tree_lines.append(rel_posix)
 
-            if not _matches_target(full_path.resolve(), target_abs):
+            if not _matches_target(resolved_target, target_abs):
                 continue
 
             try:

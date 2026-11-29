@@ -224,8 +224,6 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         content = call_gateway(req, timeout=timeout)
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(content)
         return 0
     except (json.JSONDecodeError, ValueError) as exc:
@@ -245,4 +243,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main())
