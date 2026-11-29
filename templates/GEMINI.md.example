@@ -1,6 +1,7 @@
 # Global Brain-vs-Brawn Orchestration
 
 ## 1. Blueprint Execution Protocol
+- **Context Pull Execution:** If Brain responds with a single-line `python scripts/pack_brain.py ...` pull command instead of a blueprint, run that exact command verbatim from the workspace root and hand the resulting pack back to Brain.
 - When the user pastes an Execution Blueprint containing `[CORE]`, `[HYDROGEN]`, `[WORKER-CODE]`, or `[WORKER-FAST]` tags, do **NOT** re-architect or second-guess the blueprint unless there is a concrete compile or runtime error.
 - Execute `[CORE]` / `[HYDROGEN]` steps directly using primary IDE editing tools (and installed IDE plugins when applicable).
 - Dispatch every `[WORKER-CODE]` step via:

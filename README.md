@@ -45,7 +45,7 @@ python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --dry-run --goal "Add 
 - **Preview (`--dry-run`):** Prints matched file count, skipped files (`exceeds_max_bytes` / `unreadable_or_binary`), and estimated token count without modifying the clipboard or writing `brain-context.txt`.
 
 - **Under ~65K tokens:** Copied straight to your system clipboard (`pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux, `clip` UTF-16LE / PowerShell `Set-Clipboard` on Windows).
-- **Over ~65K tokens (or `--no-clipboard`):** Safely written to `brain-context.txt` (via `--out`, or Desktop / OneDrive Desktop / current directory).
+- **Over `--clipboard-chars` (default `30000`, or `--no-clipboard` / `--split`):** Safely written to `<Desktop_or_cwd>/brain-packs/brain-<repo>[-<tag>]-<YYYYMMDD-HHMMSS>.txt` (or `--out`).
 
 ### 2. Route to Your External Brain & Execute
 
@@ -74,10 +74,20 @@ python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --dry-run --goal "Add 
 
 | Flag | Description |
 | :--- | :--- |
-| `--goal` | Task description appended at the bottom of the prompt |
+| `--goal` | Task description placed right below the repo tree |
+| `--files` | Explicit file/folder paths to pack (merges with positional targets) |
+| `--diff` | Include `git diff HEAD` (redacted, truncated at 12,000 chars) |
+| `--test` | Run unit tests and include the last 120 lines + exit code |
+| `--test-cmd` | Custom test command (parsed with `shlex.split`, `shell=False`) |
+| `--tag` | Optional tag slug for parallel-safe `brain-packs/` filenames |
+| `--target` | Surface budget preset: `neon` (220 KB, default), `antigravity` (900 KB), `aistudio` (1.5 MB) |
+| `--clipboard-chars` | Max characters before falling back from clipboard to file (default: `30000`) |
+| `--split` | Split pack across multiple files on file boundaries (always writes to disk) |
+| `--part-kb` | Max kilobytes per part when `--split` is used (defaults by `--target`) |
+| `--max-parts` | Maximum number of parts when `--split` is used (default: `10`) |
 | `--out` | Optional output file path when falling back from clipboard |
 | `--max-bytes` | Maximum file size in bytes to include (default: `120000`) |
-| `--max-tokens` | Maximum estimated tokens before falling back to file (default: `65000`) |
+| `--max-tokens` | Optional token cap; forces file fallback if exceeded and caps pack budget at `max_tokens * 4` bytes |
 | `--exclude` | Additional file/glob pattern to exclude (repeatable) |
 | `--no-clipboard` | Skip clipboard and write directly to fallback file |
 | `--no-redact` | Disable inline secret redaction inside packed file contents |
