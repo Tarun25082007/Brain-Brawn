@@ -7,6 +7,7 @@
 ```mermaid
 flowchart LR
     A["File Scout<br/>(pack-for-brain)"] --> B["scripts/pack_brain.py<br/>(Strip secrets + 65K guardrail)"]
+    B -->|--dry-run| H["Preview Summary<br/>(Files, skipped & tokens)"]
     B --> C["External Brain<br/>(Claude / Gemini / DeepSeek / GLM / Kimi)"]
     C --> D["Execution Blueprint<br/>([CORE] / [HYDROGEN] / [WORKER-*])"]
     D --> E["IDE Core / Hydrogen<br/>(Cross-file wiring & secrets)"]
@@ -30,12 +31,18 @@ From any repository root, pack only the relevant files (or the whole repo) with 
 **macOS / Linux:**
 ```bash
 python3 /path/to/brain-and-brawn/scripts/pack_brain.py --goal "Add rate limiting to login" src/auth.py
+# Preview matched/skipped files and token estimate without writing to clipboard or disk:
+python3 /path/to/brain-and-brawn/scripts/pack_brain.py --dry-run --goal "Add rate limiting to login" src/auth.py
 ```
 
 **Windows (PowerShell):**
 ```powershell
 python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --goal "Add rate limiting to login" src\auth.py
+# Preview matched/skipped files and token estimate without writing to clipboard or disk:
+python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --dry-run --goal "Add rate limiting to login" src\auth.py
 ```
+
+- **Preview (`--dry-run`):** Prints matched file count, skipped files (`exceeds_max_bytes` / `unreadable_or_binary`), and estimated token count without modifying the clipboard or writing `brain-context.txt`.
 
 - **Under ~65K tokens:** Copied straight to your system clipboard (`pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux, `clip` UTF-16LE / PowerShell `Set-Clipboard` on Windows).
 - **Over ~65K tokens (or `--no-clipboard`):** Safely written to `brain-context.txt` (via `--out`, or Desktop / OneDrive Desktop / current directory).
@@ -58,8 +65,38 @@ python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --goal "Add rate limit
 
 `brain-and-brawn` enforces a two-layer defense against credential leaks:
 
-1. **Packer Secret Stripping (`scripts/pack_brain.py`):** Automatically ignores `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `*secret*`, `*credentials*`, lockfiles, and binary assets before anything reaches your clipboard or `brain-context.txt`.
-2. **Pre-Flight Scanner (`skills/brawn-worker/worker.py`):** Scans prompts for `PRIVATE KEY`, `sk-...`, `AKIA...`, `AWS_SECRET`, and `ghp_...` patterns and blocks execution unless `--allow-secrets` is explicitly passed.
+1. **Packer Secret Stripping & Inline Redaction (`scripts/pack_brain.py`):** Automatically ignores `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `*secret*`, `*credentials*`, lockfiles, and binary assets, and redacts inline `PRIVATE KEY`, `sk-...`, `AIza...`, `AKIA...`, `AWS_SECRET`, `gh[pousr]_...`, and database URI (`mongodb`/`postgres`/`mysql`/`redis`/`amqp`) credentials before anything reaches your clipboard or `brain-context.txt`.
+2. **Pre-Flight Scanner (`skills/brawn-worker/worker.py`):** Scans prompts for `PRIVATE KEY`, `sk-...`, `AIza...`, `AKIA...`, `AWS_SECRET`, `gh[pousr]_...`, and database URI patterns and blocks execution unless `--allow-secrets` is explicitly passed.
+
+## CLI Reference
+
+### `scripts/pack_brain.py`
+
+| Flag | Description |
+| :--- | :--- |
+| `--goal` | Task description appended at the bottom of the prompt |
+| `--out` | Optional output file path when falling back from clipboard |
+| `--max-bytes` | Maximum file size in bytes to include (default: `120000`) |
+| `--max-tokens` | Maximum estimated tokens before falling back to file (default: `65000`) |
+| `--exclude` | Additional file/glob pattern to exclude (repeatable) |
+| `--no-clipboard` | Skip clipboard and write directly to fallback file |
+| `--no-redact` | Disable inline secret redaction inside packed file contents |
+| `--dry-run` | Preview matched files, skipped files, and estimated token count without copying or writing output |
+
+### `skills/brawn-worker/worker.py`
+
+| Flag | Description |
+| :--- | :--- |
+| `--prompt-file` | Read the prompt from a UTF-8 file |
+| `--stdin` | Read the prompt from standard input |
+| `--temperature` | Sampling temperature between `0.0` and `2.0` (default: `0.2`) |
+| `--allow-secrets` | Bypass the pre-flight secret scanner |
+
+## Running Tests
+
+```bash
+python -m unittest discover -s tests
+```
 
 ## Templates & Optional Local Gateway
 

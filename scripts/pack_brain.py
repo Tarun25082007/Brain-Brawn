@@ -127,11 +127,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Disable inline secret redaction inside packed file contents",
     )
     parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview matched files, skipped files, and estimated token count without copying or writing output",
+    )
+    parser.add_argument(
         "targets",
         nargs="*",
         help="Specific files or folders to pack (defaults to full repo)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.max_bytes < 1:
+        parser.error("--max-bytes must be a positive integer (>= 1)")
+    if args.max_tokens < 1:
+        parser.error("--max-tokens must be a positive integer (>= 1)")
+    return args
 
 
 def is_ignored_dir(dirname: str, extra_excludes: set[str]) -> bool:
@@ -153,6 +163,8 @@ INLINE_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAWS_SECRET(?:_ACCESS_KEY)?\s*[:=]\s*\S+"),
     re.compile(r"""\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqp)://[^:\s]+:[^@\s]+@[^\s"'`]+"""),
 )
 
@@ -180,19 +192,22 @@ def make_safe_fence(content: str, min_len: int = 3) -> str:
 def is_ignored_file(
     path: Path, extra_excludes: set[str], root: Path | None = None
 ) -> bool:
-    """Return True if path or any parent dir is a secret, lockfile, binary, or excluded."""
+    """Return True if path or any repo-relative parent dir is a secret, lockfile, binary, or excluded."""
     rel_path = path
+    check_parents = True
     if root is not None:
         try:
             rel_path = path.resolve().relative_to(root.resolve())
         except ValueError:
             rel_path = path
+            check_parents = False
 
-    for part in rel_path.parent.parts:
-        if part in ("", "."):
-            continue
-        if is_ignored_dir(part, extra_excludes):
-            return True
+    if check_parents:
+        for part in rel_path.parent.parts:
+            if part in ("", "."):
+                continue
+            if is_ignored_dir(part, extra_excludes):
+                return True
 
     name = rel_path.name.lower()
     posix = rel_path.as_posix().lower()
@@ -227,10 +242,12 @@ def collect_repo(
     max_bytes: int,
     extra_excludes: set[str],
     redact: bool = True,
-) -> tuple[list[str], list[str]]:
-    """Walk root and return (posix_tree_lines, formatted_file_blocks)."""
+) -> tuple[list[str], list[str], list[tuple[str, str]]]:
+    """Walk root and return (posix_tree_lines, formatted_file_blocks, skipped_files)."""
     tree_lines: list[str] = []
     file_blocks: list[str] = []
+    skipped: list[tuple[str, str]] = []
+    root_resolved = root.resolve()
     target_abs = [
         (t if t.is_absolute() else (root / t)).resolve() for t in targets
     ]
@@ -246,28 +263,41 @@ def collect_repo(
                 (rel_dir / filename) if rel_dir != Path(".") else Path(filename)
             )
             rel_posix = rel_path.as_posix()
+            full_path = Path(dirpath) / filename
 
-            if is_ignored_file(rel_path, extra_excludes, root=root):
+            if is_ignored_file(full_path, extra_excludes, root=root):
                 continue
+
+            if full_path.is_symlink():
+                try:
+                    resolved_target = full_path.resolve()
+                except OSError:
+                    skipped.append((rel_posix, "unreadable_or_binary"))
+                    continue
+                if not resolved_target.is_relative_to(root_resolved):
+                    skipped.append((rel_posix, "symlink_outside_root"))
+                    continue
 
             tree_lines.append(rel_posix)
 
-            full_path = Path(dirpath) / filename
             if not _matches_target(full_path.resolve(), target_abs):
                 continue
 
             try:
-                if full_path.stat().st_size <= max_bytes:
-                    content = full_path.read_text(encoding="utf-8")
-                    if redact:
-                        content = redact_secrets(content)
-                    fence = make_safe_fence(content)
-                    body = content if content.endswith("\n") else f"{content}\n"
-                    file_blocks.append(f"### FILE: {rel_posix}\n{fence}\n{body}{fence}")
+                if full_path.stat().st_size > max_bytes:
+                    skipped.append((rel_posix, "exceeds_max_bytes"))
+                    continue
+                content = full_path.read_text(encoding="utf-8")
+                if redact:
+                    content = redact_secrets(content)
+                fence = make_safe_fence(content)
+                body = content if content.endswith("\n") else f"{content}\n"
+                file_blocks.append(f"### FILE: {rel_posix}\n{fence}\n{body}{fence}")
             except (UnicodeDecodeError, OSError):
+                skipped.append((rel_posix, "unreadable_or_binary"))
                 continue
 
-    return tree_lines, file_blocks
+    return tree_lines, file_blocks, skipped
 
 
 def build_prompt(
@@ -318,7 +348,12 @@ def copy_to_clipboard(text: str) -> tuple[bool, str]:
         if ps:
             try:
                 subprocess.run(
-                    [ps, "-NoProfile", "-Command", "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+                    [
+                        ps,
+                        "-NoProfile",
+                        "-Command",
+                        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+                    ],
                     input=text.encode("utf-8"),
                     check=True,
                 )
@@ -370,9 +405,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     root = Path.cwd()
     targets = [Path(t) for t in args.targets]
+    if targets:
+        missing_targets = [
+            t for t in targets if not (t if t.is_absolute() else (root / t)).exists()
+        ]
+        for mt in missing_targets:
+            print(f"Warning: target does not exist: {mt}", file=sys.stderr)
+        if len(missing_targets) == len(targets):
+            print("Error: none of the specified targets exist.", file=sys.stderr)
+            return 1
+
     extra_excludes = set(args.exclude or [])
 
-    tree_lines, file_blocks = collect_repo(
+    tree_lines, file_blocks, skipped = collect_repo(
         root=root,
         targets=targets,
         max_bytes=args.max_bytes,
@@ -382,6 +427,15 @@ def main(argv: list[str] | None = None) -> int:
     scope_label = ", ".join(args.targets) if args.targets else "FULL REPO"
     output = build_prompt(tree_lines, file_blocks, scope_label, args.goal)
     est_tokens = len(output) // 4
+
+    if args.dry_run:
+        print(
+            f"[DRY-RUN] Tree: {len(tree_lines)} files | Packed {len(file_blocks)} files "
+            f"| Skipped {len(skipped)} files (~{est_tokens} tokens)."
+        )
+        for rel_posix, reason in skipped:
+            print(f"  [SKIP] {rel_posix}: {reason}")
+        return 0
 
     if not args.no_clipboard and est_tokens <= args.max_tokens:
         ok, method = copy_to_clipboard(output)

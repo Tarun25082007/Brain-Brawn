@@ -20,9 +20,17 @@ DEFAULT_TIMEOUT = 120
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
     ("openai_or_gateway_sk", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("aws_secret_env", re.compile(r"\bAWS_SECRET(?:_ACCESS_KEY)?\s*[:=]\s*\S+")),
     ("github_pat", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    ("database_uri", re.compile(r"""\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqp)://[^:\s]+:[^@\s]+@[^\s"'`]+""")),
+    (
+        "inline_secret_assignment",
+        re.compile(
+            r"""(?i)\b(?:api_key|secret_key|client_secret|password|passwd|auth_token|access_token)\s*[:=]\s*(["'])[^"'\r\n]{8,}\1"""
+        ),
+    ),
 ]
 
 
@@ -65,7 +73,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Bypass the pre-flight secret scanner",
     )
-    return parser.parse_intermixed_args(argv)
+    args = parser.parse_intermixed_args(argv)
+    if not (0.0 <= args.temperature <= 2.0):
+        parser.error("--temperature must be between 0.0 and 2.0")
+    return args
 
 
 def load_prompt(args: argparse.Namespace) -> str:
@@ -130,23 +141,63 @@ def build_request(
     return urllib.request.Request(endpoint, data=payload, headers=headers)
 
 
+def parse_timeout(raw: str | None, default: int = DEFAULT_TIMEOUT) -> int:
+    """Parse BRAWN_TIMEOUT as a positive integer, falling back to default."""
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return value if value >= 1 else default
+
+
+def extract_message_content(payload: dict[str, object]) -> str:
+    """Extract assistant message content from an OpenAI-compatible JSON payload."""
+    if not isinstance(payload, dict):
+        raise ValueError("Malformed gateway response: expected a JSON object.")
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("Malformed gateway response: 'choices' must be a non-empty list.")
+    first = choices[0]
+    if not isinstance(first, dict):
+        raise ValueError("Malformed gateway response: 'choices[0]' must be an object.")
+    message = first.get("message")
+    if not isinstance(message, dict):
+        raise ValueError("Malformed gateway response: 'message' must be an object.")
+    content = message.get("content")
+    if content is None or not isinstance(content, str):
+        raise ValueError("Malformed gateway response: 'message.content' is missing or null.")
+    return content
+
+
 def call_gateway(req: urllib.request.Request, timeout: int) -> str:
-    """Fast-fail TCP check (1.5s) then execute HTTP request and return message content."""
+    """Fast-fail TCP check (1.5s, unless proxy configured) then execute HTTP request and return message content."""
+    has_proxy = bool(
+        os.environ.get("HTTP_PROXY")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("http_proxy")
+        or os.environ.get("https_proxy")
+    )
     parsed = urllib.parse.urlparse(req.full_url)
-    if parsed.hostname:
+    if parsed.hostname and not has_proxy:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        with socket.create_connection((parsed.hostname, port), timeout=1.5):
+        with socket.create_connection((parsed.hostname, port), timeout=min(1.5, float(timeout))):
             pass
 
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-        return str(data["choices"][0]["message"]["content"])
+        return extract_message_content(data)
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for Brawn worker."""
     args = parse_args(argv)
-    prompt = load_prompt(args)
+    try:
+        prompt = load_prompt(args)
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"Error reading prompt: {exc}", file=sys.stderr)
+        return 1
     if not prompt.strip():
         print("Error: empty prompt passed to worker.py", file=sys.stderr)
         return 1
@@ -163,10 +214,7 @@ def main(argv: list[str] | None = None) -> int:
 
     base_url = os.environ.get("BRAWN_API_BASE", DEFAULT_API_BASE)
     api_key = os.environ.get("BRAWN_API_KEY")
-    try:
-        timeout = int(os.environ.get("BRAWN_TIMEOUT", str(DEFAULT_TIMEOUT)))
-    except ValueError:
-        timeout = DEFAULT_TIMEOUT
+    timeout = parse_timeout(os.environ.get("BRAWN_TIMEOUT"))
 
     try:
         req = build_request(base_url, api_key, args.alias, prompt, args.temperature)
@@ -176,8 +224,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         content = call_gateway(req, timeout=timeout)
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(content)
         return 0
+    except (json.JSONDecodeError, ValueError) as exc:
+        print(f"Invalid gateway response from {req.full_url}: {exc}", file=sys.stderr)
+        return 1
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="ignore")
         print(f"Gateway HTTP {exc.code} from {req.full_url}: {body}", file=sys.stderr)

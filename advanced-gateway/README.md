@@ -8,8 +8,8 @@ Copy `litellm_config.example.yaml` to `litellm_config.yaml` and set the referenc
 
 ```bash
 cp advanced-gateway/litellm_config.example.yaml advanced-gateway/litellm_config.yaml
-export GEMINI_API_KEY="your-gemini-api-key"
-export OPENAI_API_KEY="your-openai-api-key"
+export UPSTREAM_API_BASE="https://your-upstream-endpoint.com/v1"
+export UPSTREAM_API_KEY="your-upstream-api-key"
 export LITELLM_MASTER_KEY="your-local-gateway-key"
 ```
 
