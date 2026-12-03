@@ -27,15 +27,18 @@ DEFAULT_IGNORE_DIRS = {
     ".pytest_cache",
     ".ruff_cache",
     "dist",
+    "dev-dist",
     "build",
     "target",
     "coverage",
     ".next",
+    ".nuxt",
     ".vite",
     ".tox",
     ".eggs",
     ".gradle",
     ".terraform",
+    "out",
     "brain-packs",
 }
 DEFAULT_IGNORE_DIRS_LOWER: frozenset[str] = frozenset(d.lower() for d in DEFAULT_IGNORE_DIRS)
@@ -134,6 +137,9 @@ TARGET_PART_KB: dict[str, int] = {
 }
 
 DEFAULT_CLIPBOARD_CHARS = 30_000
+DEFAULT_MAX_BYTES = 100 * 1024
+CLIPBOARD_TOKEN_CAP = 65_000
+FULL_MODE_MAX_TOKENS = 400_000
 DIFF_MAX_CHARS = 12_000
 TEST_TAIL_LINES = 120
 TEST_TIMEOUT_SEC = 60
@@ -158,14 +164,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--max-bytes",
         type=int,
-        default=120_000,
-        help="Maximum file size in bytes to include (default: 120000)",
+        default=DEFAULT_MAX_BYTES,
+        help=f"Maximum file size in bytes to include (default: {DEFAULT_MAX_BYTES})",
     )
     parser.add_argument(
         "--max-tokens",
         type=int,
         default=None,
         help="Optional token cap; forces file fallback if exceeded and caps pack budget at max_tokens * 4 bytes",
+    )
+    parser.add_argument(
+        "--tree-only",
+        action="store_true",
+        help="Pack only Brain header, FULL REPO TREE, MY GOAL, and optional diff/test output (no source file bodies)",
+    )
+    parser.add_argument(
+        "--include",
+        nargs="+",
+        action="extend",
+        default=[],
+        help="Keep full repo tree, but only inline source files matching these relative POSIX prefixes or globs",
+    )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help=f"Raise token budget to {FULL_MODE_MAX_TOKENS} tokens and write .txt file when exceeding {CLIPBOARD_TOKEN_CAP} tokens",
     )
     parser.add_argument(
         "--exclude",
@@ -240,6 +263,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Disable inline secret redaction inside packed file contents",
     )
     parser.add_argument(
+        "--no-skills",
+        action="store_true",
+        help="Skip automatic Antigravity skill discovery",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview matched files, skipped files, and estimated token count without copying or writing output",
@@ -260,6 +288,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--part-kb must be a positive integer (>= 1)")
     if args.max_parts < 1:
         parser.error("--max-parts must be a positive integer (>= 1)")
+    if args.tree_only and (args.full or args.include):
+        parser.error("--tree-only cannot be combined with --full or --include")
     return args
 
 
@@ -302,14 +332,26 @@ ENV_UNQUOTED_ASSIGNMENT_PATTERN = re.compile(
     r"""(?m)^([A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD)\s*=\s*)([^\s"'#][^\s#]{7,})"""
 )
 
+COMPOSE_DEFAULT_SECRET_PATTERN = re.compile(
+    r"""\$\{([A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASS|PWD)[A-Z0-9_]*:-)([^}\s]+)\}"""
+)
 
-def redact_secrets(text: str) -> str:
+CONFIG_SECRET_EXTS = (".yml", ".yaml", ".properties", ".toml")
+
+CONFIG_UNQUOTED_ASSIGNMENT_PATTERN = re.compile(
+    r"""(?mi)^(\s*[A-Z0-9_.-]*(?:KEY|SECRET|TOKEN|PASSWORD|PASS|PWD)\s*[:=]\s*)(?!\$\{)(?!\[REDACTED_SECRET\])([^\s"'#][^\s#]{11,})"""
+)
+
+
+def redact_secrets(text: str, *, filename: str | None = None) -> str:
     """Mask hardcoded secrets in file contents with [REDACTED_SECRET]."""
-    redacted = text
+    redacted = COMPOSE_DEFAULT_SECRET_PATTERN.sub(r"${\1[REDACTED_SECRET]}", text)
     for pattern in INLINE_SECRET_PATTERNS:
         redacted = pattern.sub("[REDACTED_SECRET]", redacted)
     redacted = INLINE_ASSIGNMENT_PATTERN.sub(r'\1\2\1\3"[REDACTED_SECRET]"', redacted)
     redacted = ENV_UNQUOTED_ASSIGNMENT_PATTERN.sub(r"\1[REDACTED_SECRET]", redacted)
+    if filename and filename.lower().endswith(CONFIG_SECRET_EXTS):
+        redacted = CONFIG_UNQUOTED_ASSIGNMENT_PATTERN.sub(r"\1[REDACTED_SECRET]", redacted)
     return redacted
 
 
@@ -401,6 +443,22 @@ def _matches_target(path_abs: Path, target_abs: list[Path]) -> bool:
     return False
 
 
+def _matches_include(rel_posix: str, include_patterns: list[str]) -> bool:
+    """Return True if rel_posix matches any --include prefix or glob."""
+    if not include_patterns:
+        return True
+    for raw in include_patterns:
+        pat = raw.replace("\\", "/").strip()
+        if pat.startswith("./"):
+            pat = pat[2:]
+        pat = pat.strip("/")
+        if not pat:
+            return True
+        if rel_posix == pat or rel_posix.startswith(pat + "/") or fnmatch.fnmatch(rel_posix, pat):
+            return True
+    return False
+
+
 class CollectResult(NamedTuple):
     """Structured result from collect_repo_ex."""
 
@@ -408,6 +466,8 @@ class CollectResult(NamedTuple):
     file_blocks: list[str]
     skipped: list[tuple[str, str]]
     withheld: list[tuple[str, str]]
+    skipped_details: list[tuple[str, int, str]] = []
+    outside_include: list[str] = []
 
 
 def list_git_candidates(root: Path) -> list[Path] | None:
@@ -447,12 +507,16 @@ def collect_repo_ex(
     redact: bool = True,
     candidates: list[Path] | None = None,
     include_withheld_in_tree: bool = True,
+    include_patterns: list[str] | None = None,
+    tree_only: bool = False,
 ) -> CollectResult:
     """Walk root (or git candidates) and return CollectResult."""
     tree_lines: list[str] = []
     file_blocks: list[str] = []
     skipped: list[tuple[str, str]] = []
     withheld: list[tuple[str, str]] = []
+    skipped_details: list[tuple[str, int, str]] = []
+    outside_include: list[str] = []
     root_resolved = root.resolve()
     target_abs: list[Path] = []
     for t in targets:
@@ -475,6 +539,8 @@ def collect_repo_ex(
             for filename in sorted(filenames):
                 iter_paths.append(Path(dirpath) / filename)
 
+    limit_kb = max(1, max_bytes // 1024)
+
     for full_path in iter_paths:
         try:
             rel_path = full_path.relative_to(root)
@@ -486,6 +552,9 @@ def collect_repo_ex(
             resolved_target = full_path.resolve()
         except (OSError, RuntimeError):
             skipped.append((rel_posix, "unreadable_or_binary"))
+            if include_withheld_in_tree:
+                tree_lines.append(f"{rel_posix} (skipped: unreadable/binary)")
+                skipped_details.append((rel_posix, 0, "unreadable_or_binary"))
             continue
 
         reason = withheld_reason(
@@ -505,23 +574,52 @@ def collect_repo_ex(
             skipped.append((rel_posix, "symlink_outside_root"))
             continue
 
-        tree_lines.append(rel_posix)
+        try:
+            file_size = full_path.stat().st_size
+        except OSError:
+            skipped.append((rel_posix, "unreadable_or_binary"))
+            if include_withheld_in_tree:
+                tree_lines.append(f"{rel_posix} (skipped: unreadable/binary)")
+                skipped_details.append((rel_posix, 0, "unreadable_or_binary"))
+            continue
+
+        if file_size > max_bytes:
+            size_kb = max(1, (file_size + 1023) // 1024)
+            tree_lines.append(
+                f"{rel_posix} (skipped: >{limit_kb}KB)" if include_withheld_in_tree else rel_posix
+            )
+            skipped.append((rel_posix, "exceeds_max_bytes"))
+            skipped_details.append((rel_posix, size_kb, f">{limit_kb}KB (exceeds --max-bytes)"))
+            continue
+
+        if tree_only:
+            tree_lines.append(rel_posix)
+            continue
 
         if not _matches_target(resolved_target, target_abs):
+            tree_lines.append(rel_posix)
+            continue
+
+        if include_patterns and not _matches_include(rel_posix, include_patterns):
+            tree_lines.append(rel_posix)
+            outside_include.append(rel_posix)
             continue
 
         try:
-            if full_path.stat().st_size > max_bytes:
-                skipped.append((rel_posix, "exceeds_max_bytes"))
-                continue
             content = full_path.read_text(encoding="utf-8")
             if redact:
-                content = redact_secrets(content)
+                content = redact_secrets(content, filename=rel_posix)
             fence = make_safe_fence(content)
             body = content if content.endswith("\n") else f"{content}\n"
+            tree_lines.append(rel_posix)
             file_blocks.append(f"### FILE: {rel_posix}\n{fence}\n{body}{fence}")
         except (UnicodeDecodeError, OSError):
+            size_kb = max(1, (file_size + 1023) // 1024)
+            tree_lines.append(
+                f"{rel_posix} (skipped: unreadable/binary)" if include_withheld_in_tree else rel_posix
+            )
             skipped.append((rel_posix, "unreadable_or_binary"))
+            skipped_details.append((rel_posix, size_kb, "unreadable_or_binary"))
             continue
 
     return CollectResult(
@@ -529,6 +627,8 @@ def collect_repo_ex(
         file_blocks=file_blocks,
         skipped=skipped,
         withheld=withheld,
+        skipped_details=skipped_details,
+        outside_include=outside_include,
     )
 
 
@@ -569,10 +669,121 @@ def _format_omitted_section(omitted: list[tuple[str, int]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_pull_command(script_path: Path | None = None) -> str:
-    """Return an absolute runnable pack_brain.py pull command for CONTEXT PULL PROTOCOL."""
-    resolved = (script_path or Path(__file__)).resolve()
-    return f'python "{resolved}" --files <paths> [--diff] [--test] --goal "<short goal>"'
+def _format_skipped_omitted_section(skipped_details: list[tuple[str, int, str]]) -> str:
+    """Format the ## OMITTED FILES (Skipped) section for oversized or unreadable files."""
+    if not skipped_details:
+        return ""
+    lines = ["## OMITTED FILES (Skipped)"]
+    for rel_posix, size_kb, reason in skipped_details:
+        lines.append(f"- `{rel_posix}` ({size_kb} KB - {reason})")
+    return "\n".join(lines) + "\n"
+
+
+def _format_outside_include_section(outside_include: list[str]) -> str:
+    """Format the ## OMITTED FILES (Outside --include scope) section."""
+    if not outside_include:
+        return ""
+    lines = ["## OMITTED FILES (Outside --include scope)"]
+    for rel_posix in outside_include:
+        lines.append(f"- `{rel_posix}`")
+    return "\n".join(lines) + "\n"
+
+
+def build_pull_command() -> str:
+    """Return a portable runnable pack_brain.py pull command for CONTEXT PULL PROTOCOL."""
+    return 'python scripts/pack_brain.py --files <paths> [--diff] [--test] --goal "<short goal>"'
+
+
+_FRONTMATTER_RE = re.compile(r"^\s*---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.DOTALL)
+_FM_NAME_RE = re.compile(r"(?m)^name\s*:\s*(.+?)\s*$")
+_FM_DESC_RE = re.compile(r"(?ms)^description\s*:\s*(.*?)(?=\r?\n[A-Za-z0-9_-]+\s*:|\Z)")
+
+
+def _strip_yaml_quotes(value: str) -> str:
+    """Strip matching surrounding single or double quotes from a YAML scalar."""
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+        return v[1:-1].strip()
+    return v
+
+
+def discover_antigravity_skills(repo_root: Path) -> list[dict[str, str]]:
+    """Discover workspace and global Antigravity skills one level deep from */SKILL.md."""
+    scan_roots: list[tuple[Path, str]] = [
+        (repo_root / ".agents" / "skills", "workspace"),
+        (repo_root / ".agent" / "skills", "workspace"),
+        (Path.home() / ".gemini" / "config" / "skills", "global"),
+    ]
+    skills_by_name: dict[str, dict[str, str]] = {}
+
+    for skills_dir, scope in scan_roots:
+        if not skills_dir.is_dir():
+            continue
+        try:
+            entries = sorted(skills_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            skill_md = entry / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            try:
+                raw_text = skill_md.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+
+            fm_match = _FRONTMATTER_RE.match(raw_text)
+            if not fm_match:
+                continue
+            frontmatter = fm_match.group(1)
+
+            name_match = _FM_NAME_RE.search(frontmatter)
+            name = _strip_yaml_quotes(name_match.group(1)) if name_match else entry.name
+            if not name:
+                name = entry.name
+            name = redact_secrets(name)
+
+            if name.lower() == "pack-for-brain":
+                continue
+
+            desc_match = _FM_DESC_RE.search(frontmatter)
+            desc = ""
+            if desc_match:
+                raw_desc = desc_match.group(1).strip()
+                if raw_desc.startswith(("|", ">")):
+                    raw_desc = raw_desc[1:].strip()
+                raw_desc = _strip_yaml_quotes(raw_desc)
+                desc = " ".join(raw_desc.split())
+                if len(desc) > 200:
+                    desc = desc[:197].rstrip() + "..."
+                desc = redact_secrets(desc)
+
+            key = name.lower()
+            if key not in skills_by_name:
+                skills_by_name[key] = {
+                    "name": name,
+                    "scope": scope,
+                    "description": desc,
+                }
+
+    return sorted(skills_by_name.values(), key=lambda s: s["name"].lower())
+
+
+def _format_skills_section(skills: list[dict[str, str]] | None) -> str:
+    """Format ## INSTALLED ANTIGRAVITY SKILLS bullet list if skills are present."""
+    if not skills:
+        return ""
+    lines = ["## INSTALLED ANTIGRAVITY SKILLS"]
+    for skill in skills:
+        desc = skill.get("description", "")
+        if desc:
+            lines.append(f"- `{skill['name']}` ({skill['scope']}): {desc}")
+        else:
+            lines.append(f"- `{skill['name']}` ({skill['scope']})")
+    return "\n".join(lines) + "\n\n"
 
 
 def _build_prompt_parts(
@@ -582,24 +793,33 @@ def _build_prompt_parts(
     diff_text: str | None = None,
     test_result: tuple[int, str] | None = None,
     omitted: list[tuple[str, int]] | None = None,
+    skipped_details: list[tuple[str, int, str]] | None = None,
+    outside_include: list[str] | None = None,
+    skills: list[dict[str, str]] | None = None,
 ) -> tuple[str, str]:
     """Build (prefix, suffix) around ## SOURCE FILES for budget/split assembly."""
     goal_block = f"\n## MY GOAL\n{goal.strip()}\n" if goal.strip() else ""
     pull_cmd = build_pull_command()
+    skills_section = _format_skills_section(skills)
     prefix = (
         "You are my Software Architect (Brain). Analyze this codebase and output ONLY a structured Execution Blueprint "
-        "for my IDE builder agent (Core/Hydrogen + Brawn worker-code/worker-fast). Do NOT write full boilerplate files—output:\n"
+        "for my IDE builder agent (Core/Hydrogen + Brawn worker-code/worker-fast). "
+        "Output the complete Execution Blueprint in ONE response. Never split into Part 1 / Part 2 or ask the user to reply 'continue'. "
+        "Do NOT write full boilerplate files—output:\n"
         "1. **Architecture & Edge Cases** (concise bullets)\n"
         "2. **Exact File Plan** (path, action: CREATE/MODIFY, exact function/endpoint signatures)\n"
         "3. **Execution Steps tagged by runner:**\n"
         "   - `[CORE]` / `[HYDROGEN]`: cross-file wiring, state/auth logic, IDE plugin tasks, config changes\n"
         "   - `[WORKER-CODE]`: CRUD boilerplate, DTOs, unit tests\n"
-        "   - `[WORKER-FAST]`: SQL seeds, README/API docs, Mermaid diagrams\n\n"
+        "   - `[WORKER-FAST]`: SQL seeds, README/API docs, Mermaid diagrams\n"
+        "   - Check `## INSTALLED ANTIGRAVITY SKILLS`. Whenever a step matches an installed skill, explicitly command the IDE agent to invoke it by exact name: "
+        "`[HYDROGEN | SKILL: <skill-name>] — Use the installed Antigravity skill '<skill-name>' (/<skill-name>) to ...`. Never invent skill names that are not listed.\n\n"
         "## CONTEXT PULL PROTOCOL\n"
         "If critical files, diffs, or test outputs are missing and you cannot write an accurate blueprint, "
         "do NOT guess. Respond ONLY with a single runnable command:\n"
         f"`{pull_cmd}`\n\n"
-        "## FULL REPO TREE\n```\n"
+        + skills_section
+        + "## FULL REPO TREE\n```\n"
         + "\n".join(cap_tree(tree_lines))
         + "\n```\n"
         + goal_block
@@ -618,6 +838,10 @@ def _build_prompt_parts(
         suffix_parts.append(
             f"## TEST OUTPUT (exit code {exit_code})\n{test_fence}\n{test_body}\n{test_fence}\n"
         )
+    if skipped_details:
+        suffix_parts.append(_format_skipped_omitted_section(skipped_details))
+    if outside_include:
+        suffix_parts.append(_format_outside_include_section(outside_include))
     if omitted:
         suffix_parts.append(_format_omitted_section(omitted))
 
@@ -633,6 +857,10 @@ def build_prompt(
     diff_text: str | None = None,
     test_result: tuple[int, str] | None = None,
     omitted: list[tuple[str, int]] | None = None,
+    skipped_details: list[tuple[str, int, str]] | None = None,
+    outside_include: list[str] | None = None,
+    tree_only: bool = False,
+    skills: list[dict[str, str]] | None = None,
 ) -> str:
     """Assemble the Brain-ready Execution Blueprint prompt."""
     prefix, suffix = _build_prompt_parts(
@@ -642,8 +870,16 @@ def build_prompt(
         diff_text=diff_text,
         test_result=test_result,
         omitted=omitted,
+        skipped_details=skipped_details,
+        outside_include=outside_include,
+        skills=skills,
     )
-    return prefix + "\n\n".join(file_blocks) + suffix
+    body = (
+        "(omitted: --tree-only mode — request exact files via Context Pull Protocol)"
+        if tree_only
+        else "\n\n".join(file_blocks)
+    )
+    return prefix + body + suffix
 
 
 def _omitted_overhead_bytes(omitted: list[tuple[str, int]], has_suffix: bool) -> int:
@@ -1039,6 +1275,8 @@ def main(argv: list[str] | None = None) -> int:
 
     extra_excludes = set(args.exclude or [])
     redact = not args.no_redact
+    include_patterns = list(args.include or [])
+    skills = [] if args.no_skills else discover_antigravity_skills(root)
 
     res = collect_repo_ex(
         root=root,
@@ -1046,16 +1284,22 @@ def main(argv: list[str] | None = None) -> int:
         max_bytes=args.max_bytes,
         extra_excludes=extra_excludes,
         redact=redact,
+        include_patterns=include_patterns,
+        tree_only=args.tree_only,
     )
-    tree_lines, file_blocks, skipped, withheld = (
+    tree_lines, file_blocks, skipped, withheld, skipped_details, outside_include = (
         res.tree_lines,
         res.file_blocks,
         res.skipped,
         res.withheld,
+        res.skipped_details,
+        res.outside_include,
     )
-    if targets and not file_blocks:
+    if not args.tree_only and (targets or include_patterns) and not file_blocks:
         for t in targets:
             print(f"Warning: target produced no packable files (ignored or withheld): {t}", file=sys.stderr)
+        if include_patterns:
+            print(f"Warning: --include produced no packable files: {', '.join(include_patterns)}", file=sys.stderr)
         print("Error: specified targets produced 0 packable files.", file=sys.stderr)
         return 1
 
@@ -1071,12 +1315,27 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
 
-    scope_label = ", ".join(raw_targets) if raw_targets else "FULL REPO"
+    if args.tree_only:
+        scope_label = "TREE ONLY"
+    elif include_patterns and raw_targets:
+        scope_label = f"{', '.join(raw_targets)} | INCLUDE: {', '.join(include_patterns)}"
+    elif include_patterns:
+        scope_label = f"INCLUDE: {', '.join(include_patterns)}"
+    elif raw_targets:
+        scope_label = ", ".join(raw_targets)
+    else:
+        scope_label = "FULL REPO"
+
+    effective_max_tokens = (
+        args.max_tokens
+        if args.max_tokens is not None
+        else (FULL_MODE_MAX_TOKENS if args.full else None)
+    )
     max_pack_bytes = (
-        args.max_tokens * 4 if args.max_tokens is not None else TARGET_LIMITS[args.target]
+        effective_max_tokens * 4 if effective_max_tokens is not None else TARGET_LIMITS[args.target]
     )
 
-    if args.split:
+    if args.split and not args.tree_only:
         part_kb = args.part_kb if args.part_kb is not None else TARGET_PART_KB[args.target]
         part_max_bytes = part_kb * 1024
         prefix, suffix = _build_prompt_parts(
@@ -1085,6 +1344,9 @@ def main(argv: list[str] | None = None) -> int:
             goal=args.goal,
             diff_text=diff_text,
             test_result=test_result,
+            skipped_details=skipped_details,
+            outside_include=outside_include,
+            skills=skills,
         )
         parts, omitted = split_pack(
             repo_name=root.resolve().name,
@@ -1128,14 +1390,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {wp}")
         return 0
 
-    prefix, suffix = _build_prompt_parts(
-        tree_lines=tree_lines,
-        scope_label=scope_label,
-        goal=args.goal,
-        diff_text=diff_text,
-        test_result=test_result,
-    )
-    included_blocks, omitted = apply_pack_budget(prefix, file_blocks, suffix, max_pack_bytes)
+    if args.tree_only:
+        included_blocks: list[str] = []
+        omitted: list[tuple[str, int]] = []
+    else:
+        prefix, suffix = _build_prompt_parts(
+            tree_lines=tree_lines,
+            scope_label=scope_label,
+            goal=args.goal,
+            diff_text=diff_text,
+            test_result=test_result,
+            skipped_details=skipped_details,
+            outside_include=outside_include,
+            skills=skills,
+        )
+        included_blocks, omitted = apply_pack_budget(prefix, file_blocks, suffix, max_pack_bytes)
+
     output = build_prompt(
         tree_lines=tree_lines,
         file_blocks=included_blocks,
@@ -1144,6 +1414,10 @@ def main(argv: list[str] | None = None) -> int:
         diff_text=diff_text,
         test_result=test_result,
         omitted=omitted if omitted else None,
+        skipped_details=skipped_details if skipped_details else None,
+        outside_include=outside_include if outside_include else None,
+        tree_only=args.tree_only,
+        skills=skills,
     )
     est_tokens = len(output) // 4
 
@@ -1158,7 +1432,9 @@ def main(argv: list[str] | None = None) -> int:
 
     over_clipboard = len(output) > args.clipboard_chars
     over_tokens = args.max_tokens is not None and est_tokens > args.max_tokens
-    if not args.no_clipboard and not over_clipboard and not over_tokens:
+    over_full_clipboard_cap = args.full and est_tokens > CLIPBOARD_TOKEN_CAP
+
+    if not args.no_clipboard and not over_clipboard and not over_tokens and not over_full_clipboard_cap:
         ok, method = copy_to_clipboard(output)
         if ok:
             print(
@@ -1168,6 +1444,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     out_file = write_fallback_file(output, args.out, repo_root=root, tag=args.tag)
+    if over_full_clipboard_cap and not args.no_clipboard:
+        notice = (
+            f"[Brain-Brawn] Full pack (~{est_tokens} tokens) exceeds {CLIPBOARD_TOKEN_CAP:,}-token "
+            f"clipboard cap. Saved to:\n{out_file}"
+        )
+        ok, method = copy_to_clipboard(notice)
+        clip_note = f" Notice copied to clipboard ({method})." if ok else ""
+        print(
+            f"[FILE] Tree: {len(tree_lines)} files | Packed {len(included_blocks)} files "
+            f"(~{est_tokens} tokens). Saved to: {out_file}.{clip_note}"
+        )
+        return 0
+
     print(
         f"[FILE] Tree: {len(tree_lines)} files | Packed {len(included_blocks)} files "
         f"(~{est_tokens} tokens). Saved to: {out_file}"

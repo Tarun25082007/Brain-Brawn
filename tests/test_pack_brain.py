@@ -692,9 +692,12 @@ class TestPackBrain(HermeticEnv):
             self.assertIn("ok.py", res.tree_lines)
             self.assertIn(("loop.py", "unreadable_or_binary"), res.skipped)
 
-    def test_pull_command_is_absolute(self) -> None:
+    def test_pull_command_is_portable(self) -> None:
         cmd = pack_brain.build_pull_command()
-        self.assertIn(str(Path(pack_brain.__file__).resolve()), cmd)
+        self.assertEqual(
+            cmd,
+            'python scripts/pack_brain.py --files <paths> [--diff] [--test] --goal "<short goal>"',
+        )
 
     def test_pack_dir_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -702,6 +705,215 @@ class TestPackBrain(HermeticEnv):
             with patch.dict("os.environ", {"BRAIN_PACK_DIR": str(custom_dir)}):
                 out = pack_brain.build_output_path(repo_root=Path(tmp) / "myrepo")
             self.assertEqual(out.parent, custom_dir)
+
+    def test_tree_only_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("SECRET_OR_BODY = 'hello_world'\n", encoding="utf-8")
+            out_file = root / "tree.txt"
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(
+                    ["--tree-only", "--goal", "find auth bug", "--no-clipboard", "--out", str(out_file)]
+                )
+            self.assertEqual(rc, 0)
+            content = out_file.read_text(encoding="utf-8")
+            self.assertIn("## FULL REPO TREE", content)
+            self.assertIn("src/app.py", content)
+            self.assertIn("## MY GOAL\nfind auth bug", content)
+            self.assertIn("(omitted: --tree-only mode — request exact files via Context Pull Protocol)", content)
+            self.assertNotIn("### FILE: src/app.py", content)
+            self.assertNotIn("SECRET_OR_BODY", content)
+
+    def test_include_mode_keeps_full_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "frontend").mkdir()
+            (root / "backend").mkdir()
+            (root / "frontend" / "index.tsx").write_text("export const App = () => 1;\n", encoding="utf-8")
+            (root / "backend" / "server.py").write_text("BACKEND_BODY = 42\n", encoding="utf-8")
+            out_file = root / "inc.txt"
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(
+                    ["--include", "frontend", "--goal", "review frontend", "--no-clipboard", "--out", str(out_file)]
+                )
+            self.assertEqual(rc, 0)
+            content = out_file.read_text(encoding="utf-8")
+            self.assertIn("frontend/index.tsx", content)
+            self.assertIn("backend/server.py", content)
+            self.assertIn("### FILE: frontend/index.tsx", content)
+            self.assertNotIn("### FILE: backend/server.py", content)
+            self.assertNotIn("BACKEND_BODY", content)
+            self.assertIn("## OMITTED FILES (Outside --include scope)", content)
+
+    def test_full_mode_writes_txt_above_clipboard_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create 4 files of 70 KB each (~280 KB = ~70,000 tokens > 65,000 cap, < 400,000 full budget)
+            for i in range(4):
+                (root / f"mod_{i}.py").write_text(f"# file {i}\n" + ("x" * 70_000) + "\n", encoding="utf-8")
+            out_file = root / "full-pack.txt"
+            copied: list[str] = []
+
+            def _fake_clip(text: str) -> tuple[bool, str]:
+                copied.append(text)
+                return True, "mock"
+
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch(
+                "scripts.pack_brain.copy_to_clipboard", side_effect=_fake_clip
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(["--full", "--goal", "full audit", "--out", str(out_file)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_file.exists())
+            full_text = out_file.read_text(encoding="utf-8")
+            self.assertGreater(len(full_text) // 4, 65_000)
+            for i in range(4):
+                self.assertIn(f"### FILE: mod_{i}.py", full_text)
+            self.assertEqual(len(copied), 1)
+            self.assertIn(str(out_file), copied[0])
+            self.assertLess(len(copied[0]), 1000)
+
+    def test_redacts_unquoted_compose_default_secret(self) -> None:
+        sample = "DB_ENCRYPTION_KEY=${DB_ENCRYPTION_KEY:-SecretValue123456}\n"
+        redacted = pack_brain.redact_secrets(sample)
+        self.assertNotIn("SecretValue123456", redacted)
+        self.assertIn("[REDACTED_SECRET]", redacted)
+
+    def test_redacts_unquoted_config_secret_assignments(self) -> None:
+        yml = "jwt_secret: MySuperSecretKey12345\n"
+        props = "db.password=AnotherLongSecret99\n"
+        toml = "api_token = SuperLongTokenValue123\n"
+        for fname, text, secret in (
+            ("docker-compose.yml", yml, "MySuperSecretKey12345"),
+            ("application.properties", props, "AnotherLongSecret99"),
+            ("config.toml", toml, "SuperLongTokenValue123"),
+        ):
+            redacted = pack_brain.redact_secrets(text, filename=fname)
+            self.assertNotIn(secret, redacted)
+            self.assertIn("[REDACTED_SECRET]", redacted)
+
+    def test_oversized_file_annotated_in_tree_and_omitted_section(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ok.py").write_text("print(1)\n", encoding="utf-8")
+            (root / "huge.py").write_text("x" * (105 * 1024), encoding="utf-8")
+            out_file = root / "pack.txt"
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(["--no-clipboard", "--out", str(out_file)])
+            self.assertEqual(rc, 0)
+            content = out_file.read_text(encoding="utf-8")
+            self.assertIn("huge.py (skipped: >100KB)", content)
+            self.assertIn("## OMITTED FILES (Skipped)", content)
+            self.assertIn("`huge.py`", content)
+
+    def test_ignores_dev_dist_nuxt_out_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for d, fname in (("dev-dist", "workbox-123.js"), (".nuxt", "app.js"), ("out", "index.html")):
+                (root / d).mkdir()
+                (root / d / fname).write_text("generated", encoding="utf-8")
+            (root / "app.py").write_text("ok = True\n", encoding="utf-8")
+            res = pack_brain.collect_repo_ex(
+                root=root, targets=[], max_bytes=102_400, extra_excludes=set(), candidates=None
+            )
+            self.assertEqual(res.tree_lines, ["app.py"])
+
+    def test_single_pass_brain_header(self) -> None:
+        prompt = pack_brain.build_prompt(
+            tree_lines=["a.py"],
+            file_blocks=[],
+            scope_label="TREE ONLY",
+            goal="test",
+            tree_only=True,
+        )
+        self.assertIn(
+            "Output the complete Execution Blueprint in ONE response. Never split into Part 1 / Part 2 or ask the user to reply 'continue'.",
+            prompt,
+        )
+
+    def test_discovers_workspace_and_global_skills_with_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            fake_home = base / "home"
+            (repo / ".agents" / "skills" / "db-migrate").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "pack-for-brain").mkdir(parents=True)
+            (fake_home / ".gemini" / "config" / "skills" / "db-migrate").mkdir(parents=True)
+            (fake_home / ".gemini" / "config" / "skills" / "frontend-design").mkdir(parents=True)
+            (fake_home / ".gemini" / "config" / "skills" / "pack-for-brain").mkdir(parents=True)
+
+            (repo / ".agents" / "skills" / "db-migrate" / "SKILL.md").write_text(
+                '---\nname: db-migrate\ndescription: "Workspace migration   helper"\n---\n# body\n',
+                encoding="utf-8",
+            )
+            (repo / ".agents" / "skills" / "pack-for-brain" / "SKILL.md").write_text(
+                "---\nname: pack-for-brain\ndescription: Should be skipped\n---\n",
+                encoding="utf-8",
+            )
+            (fake_home / ".gemini" / "config" / "skills" / "db-migrate" / "SKILL.md").write_text(
+                "---\nname: db-migrate\ndescription: Global migration helper\n---\n",
+                encoding="utf-8",
+            )
+            (fake_home / ".gemini" / "config" / "skills" / "frontend-design" / "SKILL.md").write_text(
+                "---\nname: frontend-design\ndescription: Distinctive UI design\n---\n",
+                encoding="utf-8",
+            )
+            (fake_home / ".gemini" / "config" / "skills" / "pack-for-brain" / "SKILL.md").write_text(
+                "---\nname: pack-for-brain\ndescription: Should also be skipped\n---\n",
+                encoding="utf-8",
+            )
+            (repo / "app.py").write_text("print(1)\n", encoding="utf-8")
+            out_file = repo / "pack.txt"
+
+            with patch("pathlib.Path.home", return_value=fake_home), patch(
+                "pathlib.Path.cwd", return_value=repo
+            ), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(["--no-clipboard", "--out", str(out_file)])
+
+            self.assertEqual(rc, 0)
+            content = out_file.read_text(encoding="utf-8")
+            self.assertIn("## INSTALLED ANTIGRAVITY SKILLS", content)
+            self.assertLess(
+                content.index("## INSTALLED ANTIGRAVITY SKILLS"),
+                content.index("## FULL REPO TREE"),
+            )
+            self.assertIn("- `db-migrate` (workspace): Workspace migration helper", content)
+            self.assertNotIn("Global migration helper", content)
+            self.assertIn("- `frontend-design` (global): Distinctive UI design", content)
+            self.assertNotIn("- `pack-for-brain`", content)
+            self.assertIn("[HYDROGEN | SKILL: <skill-name>]", content)
+
+    def test_no_skills_flag_omits_skill_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            (repo / ".agents" / "skills" / "db-migrate").mkdir(parents=True)
+            (repo / ".agents" / "skills" / "db-migrate" / "SKILL.md").write_text(
+                "---\nname: db-migrate\ndescription: Workspace migration helper\n---\n",
+                encoding="utf-8",
+            )
+            (repo / "app.py").write_text("print(1)\n", encoding="utf-8")
+            out_file = repo / "pack.txt"
+
+            with patch("pathlib.Path.cwd", return_value=repo), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(["--no-skills", "--no-clipboard", "--out", str(out_file)])
+
+            self.assertEqual(rc, 0)
+            content = out_file.read_text(encoding="utf-8")
+            self.assertNotIn("\n## INSTALLED ANTIGRAVITY SKILLS\n", content)
+            self.assertNotIn("- `db-migrate` (workspace):", content)
 
 
 if __name__ == "__main__":

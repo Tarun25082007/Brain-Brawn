@@ -2,7 +2,7 @@
 
 **Keep your IDE agent's context window clean and your architecture sharp.**
 
-`brain-and-brawn` is a lightweight, zero-dependency Python 3.9+ workflow for Antigravity and agentic IDEs that separates **high-level architectural planning (the Brain)** from **local code execution (the Brawn)**.
+`brain-and-brawn` is a lightweight, zero-dependency Python 3.10+ workflow for Antigravity and agentic IDEs that separates **high-level architectural planning (the Brain)** from **local code execution (the Brawn)**.
 
 ```mermaid
 flowchart LR
@@ -17,7 +17,7 @@ flowchart LR
 
 ## Quickstart (2 Minutes)
 
-Zero external Python dependencies (`pip install` not required)—uses only the Python 3.9+ standard library on **macOS**, **Linux**, and **Windows**.
+Zero external Python dependencies (`pip install` not required)—uses only the Python 3.10+ standard library on **macOS**, **Linux**, and **Windows**.
 
 ### 1. Clone & Pack Context
 
@@ -46,6 +46,14 @@ python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --dry-run --goal "Add 
 
 - **Under `--clipboard-chars` (default `30000` chars / ~7.5K tokens) and `--target` (`neon` 220 KB / ~55K tokens default):** Copied straight to your system clipboard (`pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux, `clip` UTF-16LE / PowerShell `Set-Clipboard` on Windows).
 - **Over `--clipboard-chars` (default `30000`, or `--no-clipboard` / `--split`):** Safely written to `<Desktop_or_cwd>/brain-packs/brain-<repo>[-<tag>]-<YYYYMMDD-HHMMSS>.txt` (or `--out`).
+
+#### Packing Modes
+
+- **`--tree-only`:** Pack only the Brain header, `FULL REPO TREE`, `MY GOAL`, and optional `--diff`/`--test` output (no source file bodies) so the Brain picks the exact files to pull.
+- **`--include <prefixes_or_globs...>`:** Keep the full repo tree, but only inline source files matching the given relative POSIX prefixes or globs.
+- **`--full`:** Raise the token budget to `400,000` tokens (overridable via `--max-tokens`); writes a `.txt` file when exceeding the `65,000`-token clipboard cap and copies a short notice + path to the clipboard (unless `--no-clipboard`).
+- **`--files <paths...>`:** Pack explicit files or folders (e.g., for follow-up context pulls requested by the Brain).
+- **Skill Discovery:** Automatically discovers Antigravity skills for the Brain prompt unless `--no-skills` is passed.
 
 ### 2. Route to Your External Brain & Execute
 
@@ -88,11 +96,15 @@ python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --dry-run --goal "Add 
 | `--part-kb` | Max kilobytes per part when `--split` is used (defaults by `--target`) |
 | `--max-parts` | Maximum number of parts when `--split` is used (default: `10`) |
 | `--out` | Optional output file path when falling back from clipboard |
-| `--max-bytes` | Maximum file size in bytes to include (default: `120000`) |
+| `--max-bytes` | Maximum file size in bytes to include (default: `102400`) |
 | `--max-tokens` | Optional token cap; forces file fallback if exceeded and caps pack budget at `max_tokens * 4` bytes |
+| `--tree-only` | Pack only Brain header, `FULL REPO TREE`, `MY GOAL`, and optional diff/test output (no source file bodies) |
+| `--include` | Keep full repo tree, but only inline source files matching these relative POSIX prefixes or globs |
+| `--full` | Raise token budget to `400000` tokens and write `.txt` file when exceeding `65000` tokens |
 | `--exclude` | Additional file/glob pattern to exclude (repeatable) |
 | `--no-clipboard` | Skip clipboard and write directly to fallback file |
 | `--no-redact` | Disable inline secret redaction inside packed file contents |
+| `--no-skills` | Skip automatic Antigravity skill discovery |
 | `--dry-run` | Preview matched files, skipped files, and estimated token count without copying or writing output |
 
 ### `skills/brawn-worker/worker.py`
