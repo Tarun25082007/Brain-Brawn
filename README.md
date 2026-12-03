@@ -75,7 +75,7 @@ python "C:\path\to\brain-and-brawn\scripts\pack_brain.py" --dry-run --goal "Add 
 
 `brain-and-brawn` enforces a two-layer defense against credential leaks:
 
-1. **Packer Secret Stripping & Inline Redaction (`scripts/pack_brain.py`):** Automatically ignores `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `*secret*`, `*credentials*`, lockfiles, and binary assets, and redacts inline `PRIVATE KEY`, `sk-...`, `AIza...`, `AKIA...`, `AWS_SECRET`, `gh[pousr]_...`, and database URI (`mongodb`/`postgres`/`mysql`/`redis`/`amqp`) credentials before anything reaches your clipboard or `brain-packs/brain-<repo>[-<tag>]-<timestamp>.txt`.
+1. **Packer Secret Stripping & Inline Redaction (`scripts/pack_brain.py`):** Automatically ignores `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `*secret*`, `*credentials*`, lockfiles, and binary assets, and redacts inline `PRIVATE KEY`, `sk-...`, `AIza...`, `AKIA...`, `AWS_SECRET`, `gh[pousr]_...`, Docker Compose default secrets (`${VAR:-secret}`), and database URI (`mongodb`/`postgres`/`mysql`/`redis`/`amqp`) credentials before anything reaches your clipboard or `brain-packs/brain-<repo>[-<tag>]-<timestamp>.txt`.
 2. **Pre-Flight Scanner (`skills/brawn-worker/worker.py`):** Scans prompts for `PRIVATE KEY`, `sk-...`, `AIza...`, `AKIA...`, `AWS_SECRET`, `gh[pousr]_...`, and database URI patterns and blocks execution unless `--allow-secrets` is explicitly passed.
 
 ## CLI Reference
