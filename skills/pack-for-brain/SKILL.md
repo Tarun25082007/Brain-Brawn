@@ -8,7 +8,8 @@ description: Read-only file scout that locates the minimal set of relevant files
 ## Strict Guardrails
 - **DO NOT** design the architecture, suggest implementation steps, write code, or modify any files.
 - **DO NOT** read or pass `.env` files, credentials, lockfiles, or mock/seed data dumps.
-- Your **ONLY** job is to locate the minimal files needed for the user's request and pack them.
+- Your **ONLY** job is to locate the minimal files needed for the user's request (or select the appropriate packing mode) and pack them.
+- **Full review rule:** When the user says full review, **NEVER** manually pick files with `--files` and **NEVER** add `--diff`. Always run `--full` directly.
 
 ## Mode Selection Rules
 Pick the packing mode automatically based on user intent:
@@ -21,7 +22,7 @@ Pick the packing mode automatically based on user intent:
    ```bash
    python scripts/pack_brain.py --include <target_dir> --goal "<user's exact request>"
    ```
-3. **Full repository review or massive cross-stack task** -> run with `--full --goal "<goal>"`:
+3. **Full repository review or massive cross-stack task** -> NEVER manually pick files with `--files` and NEVER add `--diff`. Always run `--full` directly:
    ```bash
    python scripts/pack_brain.py --full --goal "<user's exact request>"
    ```
@@ -32,12 +33,12 @@ Pick the packing mode automatically based on user intent:
 
 ## Steps
 1. Classify the user's request using the **Mode Selection Rules** above. (Only use fast workspace search to locate exact files when the target files are already obvious or when the Brain requests them.)
-2. Run `scripts/pack_brain.py` from the workspace root with the selected mode flags:
+2. Run `pack_brain.py` (or your global `pack-brain.py`) from the workspace root with the selected mode flags:
 
    ```bash
-   python "<BRAIN_BRAWN_DIR>/scripts/pack_brain.py" --target neon --tag auth-fix --goal "<user's exact request>" --files <file1> <file2> ...
+   python "<BRAIN_BRAWN_DIR>/scripts/pack_brain.py" --target neon --tag <slug> --full|--tree-only|--include ... --goal "<user's exact request>"
    ```
-   *(Set `BRAIN_BRAWN_DIR` or replace `<BRAIN_BRAWN_DIR>` with your local clone path, e.g. `~/.gemini/config/skills/pack-for-brain` if installed globally.)*
+   *(If `scripts/pack_brain.py` is not in the current workspace root, use `<BRAIN_BRAWN_DIR>/scripts/pack_brain.py` or your global script path such as `~/.gemini/scripts/pack-brain.py`.)*
 
 ## Route 3 Context Pull Flags
 - `--tree-only`: Pack only Brain header, `FULL REPO TREE`, `MY GOAL`, and optional diff/test output (no source file bodies).
