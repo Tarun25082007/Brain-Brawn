@@ -11,6 +11,20 @@ description: Read-only file scout that locates the minimal set of relevant files
 - Your **ONLY** job is to locate the minimal files needed for the user's request (or select the appropriate packing mode) and pack them.
 - **Full review rule:** When the user says full review, **NEVER** manually pick files with `--files` and **NEVER** add `--diff`. Always run `--full` directly.
 
+## Token Budget & Automatic Guardrails
+1. **Hard Token Budget & Abort Gate**
+   - Tokens are estimated before writing final output (`total_chars / 4`).
+   - **Target:** `< 120,000` tokens (warns if exceeded).
+   - **Hard ceiling:** `150,000` tokens. If a `--full` pack exceeds `150k` tokens, `pack_brain.py` aborts the dump and prints the top 10 largest files by token count so you can exclude them (`--exclude`) or split the pack by domain (`--scope src/engine` vs `--scope src/ui`).
+2. **Aggressive Default Exclusions** (stripped unless explicitly overridden)
+   - **Lockfiles & generated files:** `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `*.min.js`, `*.min.css`, `*.map`, `dist/`, `build/`, `.next/`, `out/`, `coverage/`.
+   - **Data & assets:** `*.svg`, `*.csv`, `*.sql`, `*.ipynb`, and any `.json` file over `20 KB` (keeps `package.json` / `tsconfig.json`, drops giant fixtures/translations).
+   - **Tests & docs:** `*.test.*`, `*.spec.*`, `__tests__/`, and `docs/` are excluded by default unless `--with-tests` is passed.
+3. **Single-File Size Cap**
+   - Any single file over `50 KB` (`--max-bytes`, default `51,200` bytes) is auto-skipped with an inline one-line placeholder: `[SKIPPED: path/to/file (size) — exceeds 50KB cap]`.
+4. **Top-of-File Token Manifest**
+   - Every generated pack starts with a 5-line `=== PACK MANIFEST ===` summary showing total estimated tokens, included file count, scope, and the top 5 heaviest included files.
+
 ## Mode Selection Rules
 Pick the packing mode automatically based on user intent:
 
@@ -42,8 +56,9 @@ Pick the packing mode automatically based on user intent:
 
 ## Route 3 Context Pull Flags
 - `--tree-only`: Pack only Brain header, `FULL REPO TREE`, `MY GOAL`, and optional diff/test output (no source file bodies).
-- `--include <prefixes_or_globs...>`: Keep `FULL REPO TREE` across the entire repo, but only inline source files matching the given prefixes/globs.
-- `--full`: Raise token budget to 400,000 tokens (overridable via `--max-tokens`); writes a `.txt` file when exceeding the 65,000-token clipboard cap and copies a short notice + path.
+- `--include <prefixes_or_globs...>` / `--scope <prefixes_or_globs...>`: Keep `FULL REPO TREE` across the entire repo, but only inline source files matching the given prefixes/globs.
+- `--full`: Pack full repo with a 120k target and 150k hard abort ceiling (prints top 10 heaviest files if exceeded); writes a `.txt` file when exceeding the 65,000-token clipboard cap and copies a short notice + path.
+- `--with-tests`: Include test and docs files/directories (`*.test.*`, `*.spec.*`, `__tests__/`, `docs/`) that are excluded by default.
 - `--files <paths...>`: Explicit files/folders to pack (merges cleanly with positional targets).
 - `--diff`: Include `git diff HEAD` (redacted, truncated at 12,000 chars).
 - `--test` / `--test-cmd "<cmd>"`: Run unit tests and include the last 120 lines + exit code.

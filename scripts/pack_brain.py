@@ -75,6 +75,19 @@ BINARY_EXTENSIONS = {
     ".db",
 }
 
+DATA_ASSET_EXTENSIONS = {
+    ".csv",
+    ".sql",
+    ".ipynb",
+}
+
+TEST_DOC_DIRS = {
+    "__tests__",
+    "docs",
+}
+TEST_DOC_DIRS_LOWER: frozenset[str] = frozenset(d.lower() for d in TEST_DOC_DIRS)
+TEST_FILE_GLOBS = ("*.test.*", "*.spec.*")
+
 SECRET_EXTENSIONS = {
     ".pem",
     ".key",
@@ -137,8 +150,11 @@ TARGET_PART_KB: dict[str, int] = {
 }
 
 DEFAULT_CLIPBOARD_CHARS = 30_000
-DEFAULT_MAX_BYTES = 100 * 1024
+DEFAULT_MAX_BYTES = 50 * 1024
+JSON_MAX_BYTES = 20 * 1024
 CLIPBOARD_TOKEN_CAP = 65_000
+TARGET_TOKEN_BUDGET = 120_000
+HARD_TOKEN_CEILING = 150_000
 FULL_MODE_MAX_TOKENS = 400_000
 DIFF_MAX_CHARS = 12_000
 TEST_TAIL_LINES = 120
@@ -180,6 +196,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--include",
+        "--scope",
+        dest="include",
         nargs="+",
         action="extend",
         default=[],
@@ -268,6 +286,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip automatic Antigravity skill discovery",
     )
     parser.add_argument(
+        "--with-tests",
+        action="store_true",
+        help="Include test and docs files/directories (*.test.*, *.spec.*, __tests__/, docs/) excluded by default",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview matched files, skipped files, and estimated token count without copying or writing output",
@@ -293,10 +316,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def is_ignored_dir(dirname: str, extra_excludes: set[str]) -> bool:
+def is_ignored_dir(
+    dirname: str,
+    extra_excludes: set[str],
+    *,
+    with_tests: bool = False,
+) -> bool:
     """Return True if a directory name should be pruned from traversal."""
     lower = dirname.lower()
     if dirname in DEFAULT_IGNORE_DIRS or lower in DEFAULT_IGNORE_DIRS_LOWER:
+        return True
+    if not with_tests and lower in TEST_DOC_DIRS_LOWER:
         return True
     for pattern in SECRET_GLOBS:
         if fnmatch.fnmatch(lower, pattern):
@@ -368,6 +398,7 @@ def withheld_reason(
     root: Path | None = None,
     root_resolved: Path | None = None,
     path_resolved: Path | None = None,
+    with_tests: bool = False,
 ) -> str | None:
     """Return a short reason if path should be withheld/ignored, else None."""
     rel_path = path
@@ -385,7 +416,7 @@ def withheld_reason(
         for part in rel_path.parent.parts:
             if part in ("", "."):
                 continue
-            if is_ignored_dir(part, extra_excludes):
+            if is_ignored_dir(part, extra_excludes, with_tests=with_tests):
                 return "secret_dir" if any(fnmatch.fnmatch(part.lower(), p) for p in SECRET_GLOBS) else "excluded_dir"
 
     name = rel_path.name.lower()
@@ -399,8 +430,14 @@ def withheld_reason(
             return "secret_glob"
     if suffix in BINARY_EXTENSIONS:
         return "binary"
+    if suffix in DATA_ASSET_EXTENSIONS:
+        return "data_asset"
     if rel_path.name in LOCKFILES or name in LOCKFILES_LOWER:
         return "lockfile"
+    if not with_tests:
+        for pattern in TEST_FILE_GLOBS:
+            if fnmatch.fnmatch(name, pattern):
+                return "test_or_doc"
     for pattern in BLOAT_GLOBS:
         if fnmatch.fnmatch(name, pattern):
             return "bloat"
@@ -420,6 +457,7 @@ def is_ignored_file(
     root: Path | None = None,
     root_resolved: Path | None = None,
     path_resolved: Path | None = None,
+    with_tests: bool = False,
 ) -> bool:
     """Return True if path or any repo-relative parent dir is a secret, lockfile, binary, or excluded."""
     return (
@@ -429,6 +467,7 @@ def is_ignored_file(
             root=root,
             root_resolved=root_resolved,
             path_resolved=path_resolved,
+            with_tests=with_tests,
         )
         is not None
     )
@@ -509,6 +548,7 @@ def collect_repo_ex(
     include_withheld_in_tree: bool = True,
     include_patterns: list[str] | None = None,
     tree_only: bool = False,
+    with_tests: bool = False,
 ) -> CollectResult:
     """Walk root (or git candidates) and return CollectResult."""
     tree_lines: list[str] = []
@@ -534,7 +574,9 @@ def collect_repo_ex(
         iter_paths = []
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [
-                d for d in sorted(dirnames) if not is_ignored_dir(d, extra_excludes)
+                d
+                for d in sorted(dirnames)
+                if not is_ignored_dir(d, extra_excludes, with_tests=with_tests)
             ]
             for filename in sorted(filenames):
                 iter_paths.append(Path(dirpath) / filename)
@@ -562,6 +604,7 @@ def collect_repo_ex(
             extra_excludes,
             root_resolved=root_resolved,
             path_resolved=resolved_target,
+            with_tests=with_tests,
         )
         if reason is not None:
             if reason in {"secret_ext", "secret_glob"}:
@@ -581,6 +624,19 @@ def collect_repo_ex(
             if include_withheld_in_tree:
                 tree_lines.append(f"{rel_posix} (skipped: unreadable/binary)")
                 skipped_details.append((rel_posix, 0, "unreadable_or_binary"))
+            continue
+
+        if (
+            full_path.suffix.lower() == ".json"
+            and file_size > JSON_MAX_BYTES
+            and resolved_target not in target_abs
+        ):
+            size_kb = max(1, (file_size + 1023) // 1024)
+            tree_lines.append(
+                f"{rel_posix} (skipped: .json >20KB)" if include_withheld_in_tree else rel_posix
+            )
+            skipped.append((rel_posix, "json_over_20kb"))
+            skipped_details.append((rel_posix, size_kb, ">20KB (.json cap)"))
             continue
 
         if file_size > max_bytes:
@@ -849,6 +905,67 @@ def _build_prompt_parts(
     return prefix, suffix
 
 
+def _format_skipped_placeholders(
+    skipped_details: list[tuple[str, int, str]] | None,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> str:
+    """Return one-line [SKIPPED: ...] placeholders for files exceeding max_bytes."""
+    if not skipped_details:
+        return ""
+    limit_kb = max(1, max_bytes // 1024)
+    lines: list[str] = []
+    for rel_posix, size_kb, reason in skipped_details:
+        if "exceeds --max-bytes" in reason:
+            lines.append(f"[SKIPPED: {rel_posix} ({size_kb}KB) — exceeds {limit_kb}KB cap]")
+    return "\n".join(lines)
+
+
+def rank_heaviest_files(file_blocks: list[str], top_n: int = 10) -> list[tuple[str, int]]:
+    """Return top_n (rel_posix, est_tokens) pairs sorted descending by estimated token count."""
+    ranked: list[tuple[str, int]] = []
+    for block in file_blocks:
+        if not block.startswith("### FILE: "):
+            continue
+        ranked.append((_extract_block_rel_path(block), len(block) // 4))
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    return ranked[:top_n]
+
+
+def format_token_manifest(
+    est_tokens: int,
+    file_blocks: list[str],
+    scope_label: str,
+) -> str:
+    """Build a 5-line top-of-file token manifest for the generated pack."""
+    top5 = rank_heaviest_files(file_blocks, top_n=5)
+    file_count = sum(1 for b in file_blocks if b.startswith("### FILE: "))
+    formatted = [f"{i}. {path} (~{tok:,}t)" for i, (path, tok) in enumerate(top5, start=1)]
+    line4 = "  " + (" | ".join(formatted[:3]) if formatted[:3] else "(none)")
+    line5 = "  " + (" | ".join(formatted[3:5]) if formatted[3:5] else "=====================")
+    return "\n".join(
+        [
+            "=== PACK MANIFEST ===",
+            f"Estimated tokens: ~{est_tokens:,} | Included files: {file_count} | Scope: {scope_label}",
+            "Top 5 heaviest included files:",
+            line4,
+            line5,
+        ]
+    ) + "\n\n"
+
+
+def prepend_token_manifest(
+    output: str,
+    file_blocks: list[str],
+    scope_label: str,
+) -> tuple[str, int]:
+    """Prepend the 5-line token manifest and return (final_output, est_tokens)."""
+    draft_manifest = format_token_manifest(len(output) // 4, file_blocks, scope_label)
+    est_tokens = (len(output) + len(draft_manifest)) // 4
+    manifest = format_token_manifest(est_tokens, file_blocks, scope_label)
+    final_output = manifest + output
+    return final_output, len(final_output) // 4
+
+
 def build_prompt(
     tree_lines: list[str],
     file_blocks: list[str],
@@ -861,6 +978,7 @@ def build_prompt(
     outside_include: list[str] | None = None,
     tree_only: bool = False,
     skills: list[dict[str, str]] | None = None,
+    max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> str:
     """Assemble the Brain-ready Execution Blueprint prompt."""
     prefix, suffix = _build_prompt_parts(
@@ -874,11 +992,14 @@ def build_prompt(
         outside_include=outside_include,
         skills=skills,
     )
-    body = (
-        "(omitted: --tree-only mode — request exact files via Context Pull Protocol)"
-        if tree_only
-        else "\n\n".join(file_blocks)
-    )
+    if tree_only:
+        body = "(omitted: --tree-only mode — request exact files via Context Pull Protocol)"
+    else:
+        placeholders = _format_skipped_placeholders(skipped_details, max_bytes=max_bytes)
+        parts_body = list(file_blocks)
+        if placeholders:
+            parts_body.append(placeholders)
+        body = "\n\n".join(parts_body)
     return prefix + body + suffix
 
 
@@ -1286,6 +1407,7 @@ def main(argv: list[str] | None = None) -> int:
         redact=redact,
         include_patterns=include_patterns,
         tree_only=args.tree_only,
+        with_tests=args.with_tests,
     )
     tree_lines, file_blocks, skipped, withheld, skipped_details, outside_include = (
         res.tree_lines,
@@ -1356,8 +1478,35 @@ def main(argv: list[str] | None = None) -> int:
             part_max_bytes=part_max_bytes,
             max_parts=args.max_parts,
         )
+        omitted_set = {rel for rel, _ in omitted}
+        included_split_blocks = [
+            b for b in file_blocks if _extract_block_rel_path(b) not in omitted_set
+        ]
+        if parts:
+            parts[0], _ = prepend_token_manifest(parts[0], included_split_blocks, scope_label)
         total_chars = sum(len(p) for p in parts)
         est_tokens = total_chars // 4
+
+        if args.full and est_tokens > HARD_TOKEN_CEILING:
+            top10 = rank_heaviest_files(included_split_blocks, top_n=10)
+            print(
+                f"Error: --full pack (~{est_tokens:,} tokens) exceeds {HARD_TOKEN_CEILING:,}-token hard ceiling. Aborting dump.",
+                file=sys.stderr,
+            )
+            print("Top 10 largest files by estimated token count:", file=sys.stderr)
+            for idx, (rel_posix, tok) in enumerate(top10, start=1):
+                print(f"  {idx:2d}. {rel_posix} (~{tok:,} tokens)", file=sys.stderr)
+            print(
+                "Hint: exclude heavy files with --exclude <glob> or split by domain with --scope <dir> (e.g., --scope src/engine).",
+                file=sys.stderr,
+            )
+            return 1
+
+        if est_tokens > TARGET_TOKEN_BUDGET:
+            print(
+                f"Warning: pack (~{est_tokens:,} tokens) exceeds {TARGET_TOKEN_BUDGET:,}-token target (hard ceiling: {HARD_TOKEN_CEILING:,}).",
+                file=sys.stderr,
+            )
 
         if args.dry_run:
             print(
@@ -1404,7 +1553,11 @@ def main(argv: list[str] | None = None) -> int:
             outside_include=outside_include,
             skills=skills,
         )
-        included_blocks, omitted = apply_pack_budget(prefix, file_blocks, suffix, max_pack_bytes)
+        placeholders = _format_skipped_placeholders(skipped_details, max_bytes=args.max_bytes)
+        placeholder_reserve = (len(placeholders.encode("utf-8")) + 2) if placeholders else 0
+        included_blocks, omitted = apply_pack_budget(
+            prefix, file_blocks, suffix, max_pack_bytes, reserve_bytes=placeholder_reserve
+        )
 
     output = build_prompt(
         tree_lines=tree_lines,
@@ -1418,8 +1571,30 @@ def main(argv: list[str] | None = None) -> int:
         outside_include=outside_include if outside_include else None,
         tree_only=args.tree_only,
         skills=skills,
+        max_bytes=args.max_bytes,
     )
-    est_tokens = len(output) // 4
+    output, est_tokens = prepend_token_manifest(output, included_blocks, scope_label)
+
+    if args.full and est_tokens > HARD_TOKEN_CEILING:
+        top10 = rank_heaviest_files(included_blocks, top_n=10)
+        print(
+            f"Error: --full pack (~{est_tokens:,} tokens) exceeds {HARD_TOKEN_CEILING:,}-token hard ceiling. Aborting dump.",
+            file=sys.stderr,
+        )
+        print("Top 10 largest files by estimated token count:", file=sys.stderr)
+        for idx, (rel_posix, tok) in enumerate(top10, start=1):
+            print(f"  {idx:2d}. {rel_posix} (~{tok:,} tokens)", file=sys.stderr)
+        print(
+            "Hint: exclude heavy files with --exclude <glob> or split by domain with --scope <dir> (e.g., --scope src/engine).",
+            file=sys.stderr,
+        )
+        return 1
+
+    if est_tokens > TARGET_TOKEN_BUDGET:
+        print(
+            f"Warning: pack (~{est_tokens:,} tokens) exceeds {TARGET_TOKEN_BUDGET:,}-token target (hard ceiling: {HARD_TOKEN_CEILING:,}).",
+            file=sys.stderr,
+        )
 
     if args.dry_run:
         print(

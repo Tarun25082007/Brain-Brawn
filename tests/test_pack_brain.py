@@ -753,9 +753,9 @@ class TestPackBrain(HermeticEnv):
     def test_full_mode_writes_txt_above_clipboard_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Create 4 files of 70 KB each (~280 KB = ~70,000 tokens > 65,000 cap, < 400,000 full budget)
-            for i in range(4):
-                (root / f"mod_{i}.py").write_text(f"# file {i}\n" + ("x" * 70_000) + "\n", encoding="utf-8")
+            # Create 8 files of 35 KB each (~280 KB = ~70,000 tokens > 65,000 cap, < 150,000 hard ceiling)
+            for i in range(8):
+                (root / f"mod_{i}.py").write_text(f"# file {i}\n" + ("x" * 35_000) + "\n", encoding="utf-8")
             out_file = root / "full-pack.txt"
             copied: list[str] = []
 
@@ -773,7 +773,7 @@ class TestPackBrain(HermeticEnv):
             self.assertTrue(out_file.exists())
             full_text = out_file.read_text(encoding="utf-8")
             self.assertGreater(len(full_text) // 4, 65_000)
-            for i in range(4):
+            for i in range(8):
                 self.assertIn(f"### FILE: mod_{i}.py", full_text)
             self.assertEqual(len(copied), 1)
             self.assertIn(str(out_file), copied[0])
@@ -810,7 +810,8 @@ class TestPackBrain(HermeticEnv):
                 rc = pack_brain.main(["--no-clipboard", "--out", str(out_file)])
             self.assertEqual(rc, 0)
             content = out_file.read_text(encoding="utf-8")
-            self.assertIn("huge.py (skipped: >100KB)", content)
+            self.assertIn("huge.py (skipped: >50KB)", content)
+            self.assertIn("[SKIPPED: huge.py (105KB) — exceeds 50KB cap]", content)
             self.assertIn("## OMITTED FILES (Skipped)", content)
             self.assertIn("`huge.py`", content)
 
@@ -914,6 +915,125 @@ class TestPackBrain(HermeticEnv):
             content = out_file.read_text(encoding="utf-8")
             self.assertNotIn("\n## INSTALLED ANTIGRAVITY SKILLS\n", content)
             self.assertNotIn("- `db-migrate` (workspace):", content)
+
+    def test_full_mode_aborts_above_150k_and_prints_top_10(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create 16 files of 40 KB each (~640 KB = ~160,000 tokens > 150,000 ceiling)
+            for i in range(16):
+                size = 40_000 + i * 200
+                (root / f"mod_{i:02d}.py").write_text(
+                    f"# mod {i}\n" + ("x" * size) + "\n", encoding="utf-8"
+                )
+            out_file = root / "full-pack.txt"
+            stderr_buf = io.StringIO()
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", stderr_buf):
+                rc = pack_brain.main(["--full", "--no-skills", "--out", str(out_file)])
+            self.assertEqual(rc, 1)
+            self.assertFalse(out_file.exists())
+            err = stderr_buf.getvalue()
+            self.assertIn("150,000-token hard ceiling", err)
+            self.assertIn("Top 10 largest files", err)
+            # Heaviest files mod_15..mod_06 should be listed, mod_00 should not
+            self.assertIn("mod_15.py", err)
+            self.assertIn("mod_06.py", err)
+            self.assertNotIn("mod_00.py", err)
+
+    def test_aggressive_default_exclusions_data_json_tests_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            (root / "src" / "app.test.ts").write_text("test('x', () => {})\n", encoding="utf-8")
+            (root / "src" / "app.spec.js").write_text("it('y', () => {})\n", encoding="utf-8")
+            (root / "__tests__").mkdir()
+            (root / "__tests__" / "unit.py").write_text("assert True\n", encoding="utf-8")
+            (root / "docs").mkdir()
+            (root / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            (root / "data.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+            (root / "dump.sql").write_text("INSERT INTO x VALUES (1);\n", encoding="utf-8")
+            (root / "nb.ipynb").write_text("{}\n", encoding="utf-8")
+            (root / "icon.svg").write_text("<svg/>\n", encoding="utf-8")
+            (root / "package.json").write_text('{"name": "ok"}\n', encoding="utf-8")
+            (root / "fixtures.json").write_text('{"x": "' + ("a" * 25_000) + '"}\n', encoding="utf-8")
+
+            res_default = pack_brain.collect_repo_ex(
+                root=root, targets=[], max_bytes=50 * 1024, extra_excludes=set(), candidates=None
+            )
+            tree_str = "\n".join(res_default.tree_lines)
+            blocks_str = "\n".join(res_default.file_blocks)
+            self.assertIn("src/app.py", tree_str)
+            self.assertIn("package.json", blocks_str)
+            for excluded in (
+                "app.test.ts",
+                "app.spec.js",
+                "unit.py",
+                "guide.md",
+                "data.csv",
+                "dump.sql",
+                "nb.ipynb",
+                "icon.svg",
+            ):
+                self.assertNotIn(excluded, tree_str)
+                self.assertNotIn(excluded, blocks_str)
+            self.assertNotIn("### FILE: fixtures.json", blocks_str)
+            self.assertIn(("fixtures.json", "json_over_20kb"), res_default.skipped)
+
+            res_with_tests = pack_brain.collect_repo_ex(
+                root=root,
+                targets=[],
+                max_bytes=50 * 1024,
+                extra_excludes=set(),
+                candidates=None,
+                with_tests=True,
+            )
+            blocks_with_tests = "\n".join(res_with_tests.file_blocks)
+            self.assertIn("### FILE: src/app.test.ts", blocks_with_tests)
+            self.assertIn("### FILE: src/app.spec.js", blocks_with_tests)
+            self.assertIn("### FILE: __tests__/unit.py", blocks_with_tests)
+            self.assertIn("### FILE: docs/guide.md", blocks_with_tests)
+
+    def test_top_of_file_token_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(6):
+                (root / f"f{i}.py").write_text("x" * ((i + 1) * 500), encoding="utf-8")
+            out_file = root / "pack.txt"
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(["--no-skills", "--no-clipboard", "--out", str(out_file)])
+            self.assertEqual(rc, 0)
+            lines = out_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0], "=== PACK MANIFEST ===")
+            self.assertIn("Estimated tokens: ~", lines[1])
+            self.assertIn("Included files: 6", lines[1])
+            self.assertEqual(lines[2], "Top 5 heaviest included files:")
+            top5_text = lines[3] + "\n" + lines[4]
+            for i in range(1, 6):
+                self.assertIn(f"f{i}.py", top5_text)
+            self.assertNotIn("f0.py", top5_text)
+
+    def test_scope_alias_for_include(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "engine").mkdir(parents=True)
+            (root / "src" / "ui").mkdir(parents=True)
+            (root / "src" / "engine" / "core.py").write_text("ENGINE=1\n", encoding="utf-8")
+            (root / "src" / "ui" / "view.py").write_text("UI=1\n", encoding="utf-8")
+            out_file = root / "pack.txt"
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(
+                    ["--scope", "src/engine", "--no-skills", "--no-clipboard", "--out", str(out_file)]
+                )
+            self.assertEqual(rc, 0)
+            content = out_file.read_text(encoding="utf-8")
+            self.assertIn("### FILE: src/engine/core.py", content)
+            self.assertNotIn("### FILE: src/ui/view.py", content)
 
 
 if __name__ == "__main__":
