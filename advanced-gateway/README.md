@@ -1,6 +1,6 @@
 # Optional Phase 2: Docker & LiteLLM Gateway
 
-This guide explains how to run an optional local [LiteLLM](https://docs.litellm.ai/) gateway for **Brain & Brawn** so your IDE agent can offload `[WORKER-CODE]` and `[WORKER-FAST]` steps to fast cloud models (or local Ollama).
+This guide explains how to run an optional local [LiteLLM](https://docs.litellm.ai/) gateway for **Brain & Brawn** so your IDE agent can offload docs-only `[WORKER-FAST]` steps (READMEs, API docs, changelogs, Mermaid diagrams) to fast cloud models (or local Ollama).
 
 ## 1. Prerequisites & Configuration
 

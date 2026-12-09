@@ -10,15 +10,6 @@ litellm_settings:
   cooldown_time: 30
 
 model_list:
-  - model_name: worker-code
-    litellm_params:
-      model: openai/your-free-coder-model
-      api_base: os.environ/UPSTREAM_API_BASE
-      api_key: os.environ/UPSTREAM_API_KEY
-      max_tokens: 4096
-      temperature: 0.1
-      frequency_penalty: 0.2 # Breaks token repetition loops (e.g. .por2/.por3/.por4)
-
   - model_name: worker-fast
     litellm_params:
       model: openai/your-free-fast-model

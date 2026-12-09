@@ -2,16 +2,15 @@
 
 ## 1. Blueprint Execution Protocol
 - **Context Pull Execution:** If Brain responds with a single-line `python "<path>/pack_brain.py" --files ...` pull command instead of a blueprint, run that exact command verbatim from the workspace root and hand the resulting pack back to Brain.
-- When the user pastes an Execution Blueprint containing `[CORE]`, `[HYDROGEN]`, `[WORKER-CODE]`, or `[WORKER-FAST]` tags, do **NOT** re-architect or second-guess the blueprint unless there is a concrete compile or runtime error.
-- Execute `[CORE]` / `[HYDROGEN]` steps directly using primary IDE editing tools (and installed IDE plugins when applicable).
-- Dispatch every `[WORKER-CODE]` step via:
-  `python "<BRAIN_BRAWN_DIR>/skills/brawn-worker/worker.py" worker-code "<self-contained-prompt>"`
-- Dispatch every `[WORKER-FAST]` step via:
+- **No Antigravity Skill Invocations:** Do **NOT** invoke `/<skill>` slash commands during Blueprint execution; all architectural, security, UX, and edge-case reasoning is done by Brain (Neon).
+- When the user pastes an Execution Blueprint containing `[CORE]`, `[HYDROGEN]`, or `[WORKER-FAST]` tags, do **NOT** re-architect or second-guess the blueprint unless there is a concrete compile or runtime error.
+- Execute `[CORE]` / `[HYDROGEN]` steps directly using primary IDE editing tools: this covers **all** code changes, CRUD boilerplate, DTOs, refactoring, config, and unit tests.
+- Dispatch every `[WORKER-FAST]` step (strictly non-code documentation: READMEs, API docs, changelogs, Mermaid diagrams, and prose summaries) via:
   `python "<BRAIN_BRAWN_DIR>/skills/brawn-worker/worker.py" worker-fast "<self-contained-prompt>"`
   *(For multi-line prompts, prefer `--prompt-file <path>` or `--stdin`.)*
 
-*(If Phase 2 `brawn-worker` is not enabled, execute `[WORKER-CODE]` and `[WORKER-FAST]` steps directly in the primary IDE session.)*
+*(If Phase 2 `brawn-worker` is not enabled, execute `[WORKER-FAST]` documentation steps directly in the primary IDE session.)*
 
-## 2. Automatic Brawn Delegation (Optional Phase 2)
-- When `brawn-worker` is configured, offload bulk CRUD boilerplate, unit test suites (`worker-code`), SQL seed scripts, READMEs, and Mermaid diagrams (`worker-fast`) instead of generating large boilerplate blocks in the main IDE session.
+## 2. Docs-Only Brawn Delegation (Optional Phase 2)
+- When `brawn-worker` is configured, offload only non-code documentation artifacts (`worker-fast`: READMEs, API docs, changelogs, Mermaid diagrams, prose summaries). Never delegate code, boilerplate, refactoring, SQL seeds, or unit tests to `worker.py`.
 - **Strict Privacy Guardrail:** Never pass `.env` files, API keys, passwords, or private credentials to `worker.py` or external Browser Brains. Keep sensitive files strictly inside your primary local IDE session.

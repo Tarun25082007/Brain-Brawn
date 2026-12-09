@@ -8,7 +8,7 @@ description: Read-only file scout that locates the minimal set of relevant files
 ## Strict Guardrails
 - **DO NOT** design the architecture, suggest implementation steps, write code, or modify any files.
 - **DO NOT** read or pass `.env` files, credentials, lockfiles, or mock/seed data dumps.
-- Your **ONLY** job is to locate the minimal files needed for the user's request (or select the appropriate packing mode) and pack them.
+- Your **ONLY** job is to locate the minimal files needed for the user's request (or select the appropriate packing mode) and pack them. Brain performs all architectural, security, UX, and edge-case reasoning directly without Antigravity skill discovery or skill invocations.
 - **Full review rule:** When the user says full review, **NEVER** manually pick files with `--files` and **NEVER** add `--diff`. Always run `--full` directly.
 
 ## Token Budget & Automatic Guardrails
@@ -22,6 +22,7 @@ description: Read-only file scout that locates the minimal set of relevant files
    - **Tests & docs:** `*.test.*`, `*.spec.*`, `__tests__/`, and `docs/` are excluded by default unless `--with-tests` is passed.
 3. **Single-File Size Cap**
    - Any single file over `50 KB` (`--max-bytes`, default `51,200` bytes) is auto-skipped with an inline one-line placeholder: `[SKIPPED: path/to/file (size) — exceeds 50KB cap]`.
+   - Explicit single-file targets (`--files <path>` or positional file targets) allow up to `200 KB` (`204,800` bytes) by default unless `--max-bytes` is explicitly specified.
 4. **Top-of-File Token Manifest**
    - Every generated pack starts with a 5-line `=== PACK MANIFEST ===` summary showing total estimated tokens, included file count, scope, and the top 5 heaviest included files.
 
@@ -59,7 +60,7 @@ Pick the packing mode automatically based on user intent:
 - `--include <prefixes_or_globs...>` / `--scope <prefixes_or_globs...>`: Keep `FULL REPO TREE` across the entire repo, but only inline source files matching the given prefixes/globs.
 - `--full`: Pack full repo with a 120k target and 150k hard abort ceiling (prints top 10 heaviest files if exceeded); writes a `.txt` file when exceeding the 65,000-token clipboard cap and copies a short notice + path.
 - `--with-tests`: Include test and docs files/directories (`*.test.*`, `*.spec.*`, `__tests__/`, `docs/`) that are excluded by default.
-- `--files <paths...>`: Explicit files/folders to pack (merges cleanly with positional targets).
+- `--files <paths...>`: Explicit files/folders to pack (merges cleanly with positional targets; explicit single-file targets allow up to `200 KB` unless `--max-bytes` is explicitly set).
 - `--diff`: Include `git diff HEAD` (redacted, truncated at 12,000 chars).
 - `--test` / `--test-cmd "<cmd>"`: Run unit tests and include the last 120 lines + exit code.
 - `--target {neon,antigravity,aistudio}`: Enforce surface-safe hard pack caps (`neon` 220 KB, `antigravity` 900 KB, `aistudio` 1.5 MB).

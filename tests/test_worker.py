@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -25,7 +26,7 @@ class TestBrawnWorker(HermeticEnv):
         req_no_key = worker.build_request(
             base_url="http://127.0.0.1:4000/v1",
             api_key=None,
-            model="worker-code",
+            model="worker-fast",
             prompt="hello",
             temperature=0.2,
         )
@@ -46,7 +47,7 @@ class TestBrawnWorker(HermeticEnv):
         with tempfile.TemporaryDirectory() as tmp:
             prompt_file = Path(tmp) / "prompt.txt"
             prompt_file.write_text("from file", encoding="utf-8")
-            args_file = worker.parse_args(["worker-code", "--prompt-file", str(prompt_file)])
+            args_file = worker.parse_args(["worker-fast", "--prompt-file", str(prompt_file)])
             self.assertEqual(worker.load_prompt(args_file), "from file")
 
         with patch("sys.stdin", io.StringIO("from stdin")):
@@ -64,7 +65,7 @@ class TestBrawnWorker(HermeticEnv):
         with patch("sys.stderr", new_callable=io.StringIO) as fake_err, patch(
             "urllib.request.urlopen"
         ) as mock_open:
-            rc = worker.main(["worker-code", secret_prompt])
+            rc = worker.main(["worker-fast", secret_prompt])
             self.assertEqual(rc, 2)
             self.assertIn("Blocked:", fake_err.getvalue())
             mock_open.assert_not_called()
@@ -78,7 +79,7 @@ class TestBrawnWorker(HermeticEnv):
         with patch("socket.create_connection", return_value=MagicMock()), patch(
             "urllib.request.urlopen", return_value=mock_resp
         ), patch("sys.stdout", new_callable=io.StringIO):
-            rc_allowed = worker.main(["worker-code", "--allow-secrets", secret_prompt])
+            rc_allowed = worker.main(["worker-fast", "--allow-secrets", secret_prompt])
             self.assertEqual(rc_allowed, 0)
 
     def test_http_and_connection_error_handling(self) -> None:
@@ -92,7 +93,7 @@ class TestBrawnWorker(HermeticEnv):
         with patch("socket.create_connection", return_value=MagicMock()), patch(
             "urllib.request.urlopen", side_effect=http_err
         ), patch("sys.stderr", new_callable=io.StringIO) as fake_err:
-            rc = worker.main(["worker-code", "generate unit test"])
+            rc = worker.main(["worker-fast", "write README section"])
             self.assertEqual(rc, 1)
             self.assertIn("Gateway HTTP 401", fake_err.getvalue())
 
@@ -100,7 +101,7 @@ class TestBrawnWorker(HermeticEnv):
             "urllib.request.urlopen",
             side_effect=urllib.error.URLError("connection refused"),
         ), patch("sys.stderr", new_callable=io.StringIO) as fake_err:
-            rc = worker.main(["worker-code", "generate unit test"])
+            rc = worker.main(["worker-fast", "write README section"])
             self.assertEqual(rc, 1)
             self.assertIn("Gateway unreachable", fake_err.getvalue())
 
@@ -111,7 +112,7 @@ class TestBrawnWorker(HermeticEnv):
         ) as mock_conn, patch("urllib.request.urlopen") as mock_open, patch(
             "sys.stderr", new_callable=io.StringIO
         ) as fake_err:
-            rc = worker.main(["worker-code", "generate unit test"])
+            rc = worker.main(["worker-fast", "write README section"])
             self.assertEqual(rc, 1)
             mock_conn.assert_called_once_with(("127.0.0.1", 4000), timeout=1.5)
             mock_open.assert_not_called()
@@ -124,12 +125,12 @@ class TestBrawnWorker(HermeticEnv):
             "data:text/plain,hi",
         ):
             with self.assertRaises(ValueError):
-                worker.build_request(bad_url, None, "worker-code", "hi", 0.2)
+                worker.build_request(bad_url, None, "worker-fast", "hi", 0.2)
 
             with patch.dict("os.environ", {"BRAWN_API_BASE": bad_url}), patch(
                 "urllib.request.urlopen"
             ) as mock_open, patch("sys.stderr", new_callable=io.StringIO) as fake_err:
-                rc = worker.main(["worker-code", "hello"])
+                rc = worker.main(["worker-fast", "hello"])
                 self.assertEqual(rc, 1)
                 mock_open.assert_not_called()
                 self.assertIn("Invalid BRAWN_API_BASE", fake_err.getvalue())
@@ -169,12 +170,12 @@ class TestBrawnWorker(HermeticEnv):
 
     def test_rejects_url_without_host(self) -> None:
         with self.assertRaises(ValueError):
-            worker.build_request("http://", None, "worker-code", "hi", 0.2)
+            worker.build_request("http://", None, "worker-fast", "hi", 0.2)
 
         with patch.dict("os.environ", {"BRAWN_API_BASE": "http://"}), patch(
             "urllib.request.urlopen"
         ) as mock_open, patch("sys.stderr", new_callable=io.StringIO) as fake_err:
-            rc = worker.main(["worker-code", "hello"])
+            rc = worker.main(["worker-fast", "hello"])
             self.assertEqual(rc, 1)
             mock_open.assert_not_called()
             self.assertIn("Invalid BRAWN_API_BASE", fake_err.getvalue())
@@ -183,7 +184,7 @@ class TestBrawnWorker(HermeticEnv):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "missing.txt"
             with patch("sys.stderr", new_callable=io.StringIO) as fake_err:
-                rc = worker.main(["worker-code", "--prompt-file", str(path)])
+                rc = worker.main(["worker-fast", "--prompt-file", str(path)])
             self.assertEqual(rc, 1)
             self.assertIn("Error reading prompt:", fake_err.getvalue())
 
@@ -204,9 +205,9 @@ class TestBrawnWorker(HermeticEnv):
     def test_rejects_invalid_temperature(self) -> None:
         with patch("sys.stderr", new_callable=io.StringIO):
             with self.assertRaises(SystemExit):
-                worker.parse_args(["worker-code", "--temperature", "-0.1", "hi"])
+                worker.parse_args(["worker-fast", "--temperature", "-0.1", "hi"])
             with self.assertRaises(SystemExit):
-                worker.parse_args(["worker-code", "--temperature", "2.5", "hi"])
+                worker.parse_args(["worker-fast", "--temperature", "2.5", "hi"])
 
     def test_tcp_fast_fail_respects_short_timeout(self) -> None:
         with patch.dict("os.environ", {"BRAWN_TIMEOUT": "1"}), patch(
@@ -214,7 +215,7 @@ class TestBrawnWorker(HermeticEnv):
         ) as mock_conn, patch("urllib.request.urlopen") as mock_open, patch(
             "sys.stderr", new_callable=io.StringIO
         ) as fake_err:
-            rc = worker.main(["worker-code", "hello"])
+            rc = worker.main(["worker-fast", "hello"])
         self.assertEqual(rc, 1)
         mock_conn.assert_called_once_with(("127.0.0.1", 4000), timeout=1.0)
         mock_open.assert_not_called()
@@ -237,7 +238,7 @@ class TestBrawnWorker(HermeticEnv):
         ), patch("urllib.request.urlopen", return_value=mock_resp) as mock_open, patch(
             "sys.stdout", new_callable=io.StringIO
         ):
-            rc = worker.main(["worker-code", "--timeout", "15", "hello"])
+            rc = worker.main(["worker-fast", "--timeout", "15", "hello"])
         self.assertEqual(rc, 0)
         self.assertEqual(mock_open.call_args[1]["timeout"], 15)
 
@@ -245,7 +246,7 @@ class TestBrawnWorker(HermeticEnv):
         with patch(
             "socket.create_connection", side_effect=TimeoutError("timed out")
         ), patch("sys.stderr", new_callable=io.StringIO) as fake_err:
-            rc = worker.main(["worker-code", "--timeout", "5", "hello"])
+            rc = worker.main(["worker-fast", "--timeout", "5", "hello"])
         self.assertEqual(rc, 1)
         err = fake_err.getvalue()
         self.assertIn("timed out", err)
@@ -262,7 +263,7 @@ class TestBrawnWorker(HermeticEnv):
         ), patch("sys.stdout", new_callable=io.StringIO), patch(
             "sys.stderr", new_callable=io.StringIO
         ) as fake_err:
-            rc = worker.main(["worker-code", "hello"])
+            rc = worker.main(["worker-fast", "hello"])
         self.assertEqual(rc, 0)
         self.assertIn("finish_reason=length", fake_err.getvalue())
 
@@ -270,13 +271,13 @@ class TestBrawnWorker(HermeticEnv):
         with tempfile.TemporaryDirectory() as tmp:
             bom_file = Path(tmp) / "bom.txt"
             bom_file.write_bytes(b"\xef\xbb\xbfhello bom")
-            args = worker.parse_args(["worker-code", "--prompt-file", str(bom_file)])
+            args = worker.parse_args(["worker-fast", "--prompt-file", str(bom_file)])
             self.assertEqual(worker.load_prompt(args), "hello bom")
 
             utf16_file = Path(tmp) / "utf16.txt"
             utf16_file.write_bytes("hello utf16".encode("utf-16"))
             with patch("sys.stderr", new_callable=io.StringIO) as fake_err:
-                rc = worker.main(["worker-code", "--prompt-file", str(utf16_file)])
+                rc = worker.main(["worker-fast", "--prompt-file", str(utf16_file)])
             self.assertEqual(rc, 1)
             self.assertIn("UTF-16LE", fake_err.getvalue())
 
@@ -293,7 +294,7 @@ class TestBrawnWorker(HermeticEnv):
         ) as mock_conn, patch(
             "urllib.request.build_opener", return_value=mock_opener
         ) as mock_build_opener, patch("sys.stdout", new_callable=io.StringIO):
-            rc = worker.main(["worker-code", "hello"])
+            rc = worker.main(["worker-fast", "hello"])
         self.assertEqual(rc, 0)
         mock_conn.assert_called_once()
         mock_build_opener.assert_called_once()
@@ -309,6 +310,41 @@ class TestBrawnWorker(HermeticEnv):
         self.assertEqual(
             req.full_url, "https://open.bigmodel.cn/api/paas/v4/chat/completions"
         )
+
+    def test_default_alias_is_worker_fast(self) -> None:
+        args = worker.parse_args(["--stdin"])
+        self.assertEqual(args.alias, "worker-fast")
+
+    def test_rejects_retired_worker_code_alias(self) -> None:
+        for bad_alias in ("worker-code", "WORKER-CODE"):
+            with patch("sys.stderr", new_callable=io.StringIO) as fake_err:
+                rc = worker.main([bad_alias, "write code"])
+            self.assertEqual(rc, 1)
+            err = fake_err.getvalue()
+            self.assertIn("retired", err)
+            self.assertIn("worker-fast", err)
+
+    def test_loopback_proxy_bypass_does_not_mutate_no_proxy_env(self) -> None:
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps(
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        ).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+        mock_opener = MagicMock()
+        mock_opener.open.return_value = mock_resp
+        with patch.dict("os.environ", {"HTTP_PROXY": "http://proxy.example:8080"}), patch(
+            "socket.create_connection"
+        ), patch(
+            "urllib.request.build_opener", return_value=mock_opener
+        ), patch("sys.stdout", new_callable=io.StringIO):
+            rc = worker.main(["worker-fast", "hello"])
+            self.assertIsNone(os.environ.get("NO_PROXY"))
+        self.assertEqual(rc, 0)
+
+    def test_rejects_conflicting_prompt_file_and_stdin(self) -> None:
+        with patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit):
+                worker.parse_args(["worker-fast", "--prompt-file", "a.txt", "--stdin"])
 
 
 if __name__ == "__main__":

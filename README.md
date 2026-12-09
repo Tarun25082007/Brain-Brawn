@@ -10,10 +10,10 @@ flowchart LR
     B -->|--dry-run| H["Preview Summary<br/>(Files, skipped & tokens)"]
     B -->|--tree-only / --include / --full| C["External Brain<br/>(Claude / Gemini / DeepSeek / GLM / Kimi)"]
     C -->|Context Pull Loop| B
-    C --> D["Execution Blueprint<br/>([CORE] / [HYDROGEN] / [WORKER-*])"]
-    D --> E["IDE Core / Hydrogen<br/>(Cross-file wiring & secrets)"]
+    C --> D["Execution Blueprint<br/>([CORE] / [HYDROGEN] / [WORKER-FAST])"]
+    D --> E["IDE Core / Hydrogen<br/>(All code, wiring, tests & secrets)"]
     D --> F["Local Gateway<br/>(BRAWN_API_BASE)"]
-    F --> G["worker-code / worker-fast<br/>(Boilerplate, tests & docs)"]
+    F --> G["worker-fast<br/>(READMEs, API docs & Mermaid diagrams)"]
 ```
 
 ## Quickstart (2 Minutes)
@@ -53,16 +53,16 @@ python "C:\path\to\Brain-Brawn\scripts\pack_brain.py" --dry-run --goal "Add rate
 - **`--tree-only`:** Pack only the Brain header, `FULL REPO TREE`, `MY GOAL`, and optional `--diff`/`--test` output (no source file bodies) so the Brain picks the exact files to pull. Cannot be combined with `--full` or `--include`.
 - **`--include` / `--scope <prefixes_or_globs...>`:** Keep the full repo tree, but only inline source files matching the given relative POSIX prefixes or globs.
 - **`--full`:** Raise the byte budget to `400,000` tokens (overridable via `--max-tokens`). Warns on `stderr` above `120,000` tokens and **aborts** above the `150,000`-token hard ceiling (printing the top 10 heaviest files so you can `--exclude` them or narrow with `--scope`). If over `65,000` tokens, writes a `.txt` file and copies a short notice + path to the clipboard (unless `--no-clipboard`).
-- **`--files <paths...>` / positional `targets`:** Pack explicit files or folders (e.g., for follow-up context pulls requested by the Brain).
+- **`--files <paths...>` / positional `targets`:** Pack explicit files or folders (e.g., for follow-up context pulls requested by the Brain). Explicit single-file targets allow up to `200 KB` by default unless `--max-bytes` is explicitly set.
 - **`--with-tests`:** Include test and docs files/directories (`*.test.*`, `*.spec.*`, `__tests__/`, `docs/`) that are excluded by default.
-- **Skill Discovery:** Automatically discovers workspace (`.agents/skills/*/SKILL.md`, `.agent/skills/*/SKILL.md`) and global (`~/.gemini/config/skills/*/SKILL.md`) Antigravity skills (excluding `pack-for-brain`) and injects `## INSTALLED ANTIGRAVITY SKILLS` into the prompt unless `--no-skills` is passed.
+- **Brain-First Reasoning (No Skills):** Brain performs all architectural, security, UX, and edge-case reasoning directly; Antigravity skill discovery and slash-command skill invocations are disabled.
 
 ### 2. Route to Your External Brain & Execute
 
 1. Paste (`Ctrl+V` / `Cmd+V`) into your chosen Browser Brain (**Claude**, **Gemini**, **DeepSeek**, **Z.ai GLM**, or **Kimi**).
 2. If the Brain responds with a single-line `python scripts/pack_brain.py --files ...` Context Pull command, run it and paste the updated pack back to the Brain.
 3. Paste the returned **Execution Blueprint** into your IDE agent.
-4. Your IDE agent executes `[CORE]` / `[HYDROGEN]` steps directly, and optionally offloads `[WORKER-CODE]` / `[WORKER-FAST]` steps via `skills/brawn-worker/worker.py`.
+4. Your IDE agent executes `[CORE]` / `[HYDROGEN]` steps directly (all code, boilerplate, refactoring, config, and unit tests), and optionally offloads `[WORKER-FAST]` non-code documentation steps via `skills/brawn-worker/worker.py`.
 
 ## Environment Variables
 
@@ -81,7 +81,7 @@ python "C:\path\to\Brain-Brawn\scripts\pack_brain.py" --dry-run --goal "Add rate
 
 1. **Packer Exclusions & Inline Redaction (`scripts/pack_brain.py`):**
    - **Auto-withheld secrets & dirs:** `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.tfstate*`, `*.tfvars`, `*.jks`, `*.keystore`, `*.ppk`, `*.kdbx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `.npmrc`, `.pypirc`, `.netrc`, `service-account*.json`, `google-services.json`, `kubeconfig*`, `*secret*`, `*credentials*` (listed in `FULL REPO TREE` as `(withheld: ...)` with no file contents).
-   - **Auto-skipped bloat, assets & oversized files:** Lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `poetry.lock`, `Cargo.lock`, `go.sum`, `bun.lockb`, `Pipfile.lock`, `composer.lock`, `Gemfile.lock`, `npm-shrinkwrap.json`, `brain-context.txt`), `*.min.js`, `*.min.css`, `*.map`, `brain-*.txt`, binary/media/font/archive files (including `.svg`, `.sqlite`, `.db`), data assets (`.csv`, `.sql`, `.ipynb`), `.json` files over `20 KB` (unless explicitly targeted), files over `--max-bytes` (`51,200` bytes / `50 KB` default, replaced with a one-line `[SKIPPED: ...]` placeholder), symlinks outside the repo root, and tests/docs unless `--with-tests` is passed.
+   - **Auto-skipped bloat, assets & oversized files:** Lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `poetry.lock`, `Cargo.lock`, `go.sum`, `bun.lockb`, `Pipfile.lock`, `composer.lock`, `Gemfile.lock`, `npm-shrinkwrap.json`, `brain-context.txt`), `*.min.js`, `*.min.css`, `*.map`, `brain-*.txt`, binary/media/font/archive files (including `.svg`, `.sqlite`, `.db`), data assets (`.csv`, `.sql`, `.ipynb`), `.json` files over `20 KB` (unless explicitly targeted), files over `--max-bytes` (`51,200` bytes / `50 KB` default, or `200 KB` for explicit single-file targets unless `--max-bytes` is explicitly set, replaced with a one-line `[SKIPPED: ...]` placeholder), symlinks outside the repo root, and tests/docs unless `--with-tests` is passed.
    - **Inline redaction (unless `--no-redact`):** Redacts PEM private keys (including truncated/unclosed blocks), `sk-...`, `sk_live_`/`rk_live_`, Slack `xox[abprs]-...`, `github_pat_...`, `gh[pousr]_...`, JWTs (`eyJ...`), SendGrid (`SG....`), npm (`npm_...`), `AIza...`, `AKIA...`, `AWS_SECRET(_ACCESS_KEY)`, database URIs (`mongodb(+srv)`, `postgres(ql)`, `mysql`, `redis`, `amqp`), quoted secret/password/token assignments, unquoted `.env`-style `KEY|SECRET|TOKEN|PASSWORD` assignments, Docker Compose default secrets (`${VAR:-secret}`), and unquoted `.yml`/`.yaml`/`.properties`/`.toml` secret assignments across packed files, `--diff`, and `--test` output.
 2. **Pre-Flight Scanner & Network Safety (`skills/brawn-worker/worker.py`):**
    - Scans prompts for private keys, `sk-...`, `sk_live_`/`rk_live_`, Slack tokens, `github_pat_...`, JWTs, SendGrid/npm/Google/AWS keys, `gh[pousr]_...`, database URIs, and secret/password/token assignments, blocking execution (exit code `2`) unless `--allow-secrets` is passed.
@@ -110,16 +110,16 @@ python scripts/pack_brain.py [options] [targets ...]
 | `--part-kb` | Max kilobytes per part when `--split` is used (defaults: `neon` `220`, `antigravity` `900`, `aistudio` `500`) |
 | `--max-parts` | Maximum number of parts when `--split` is used (default: `10`) |
 | `--out` | Optional output file path when falling back from clipboard |
-| `--max-bytes` | Maximum single-file size in bytes to include (default: `51200` / `50 KB`) |
+| `--max-bytes` | Maximum single-file size in bytes to include (default: `51200` / `50 KB`; explicit single-file targets allow up to `200 KB` unless explicitly set) |
 | `--max-tokens` | Optional token cap; forces file fallback if exceeded and caps pack budget at `max_tokens * 4` bytes |
 | `--tree-only` | Pack only Brain header, `FULL REPO TREE`, `MY GOAL`, and optional diff/test output (no source file bodies) |
 | `--include`, `--scope` | Keep full repo tree, but only inline source files matching these relative POSIX prefixes or globs |
 | `--full` | Raise token budget to `400,000` tokens (warns >`120,000`, aborts >`150,000`) and write `.txt` file when exceeding `65,000` tokens |
-| `--exclude` | Additional file/glob pattern to exclude (repeatable) |
+| `--exclude` | Additional file/glob pattern or directory prefix to exclude (repeatable) |
 | `--with-tests` | Include test and docs files/directories (`*.test.*`, `*.spec.*`, `__tests__/`, `docs/`) excluded by default |
 | `--no-clipboard` | Skip clipboard and write directly to fallback file |
 | `--no-redact` | Disable inline secret redaction inside packed file contents, diff, and test output |
-| `--no-skills` | Skip automatic Antigravity skill discovery |
+| `--no-skills` | Deprecated no-op kept for CLI compatibility (skill discovery is disabled) |
 | `--dry-run` | Preview matched files, skipped files, and estimated token count without copying or writing output |
 
 ### `skills/brawn-worker/worker.py`
@@ -130,10 +130,10 @@ python skills/brawn-worker/worker.py [alias] [prompt] [options]
 
 | Argument / Flag | Description |
 | :--- | :--- |
-| `alias` | Optional gateway model alias (default: `worker-code`; must match `^[A-Za-z0-9._:/-]{1,64}$`) |
-| `prompt` | Optional self-contained task prompt (or `-` to read from `stdin`) |
-| `--prompt-file` | Read the prompt from a UTF-8 file (`utf-8-sig` supported) |
-| `--stdin` | Read the prompt from standard input |
+| `alias` | Optional docs-only gateway model alias (default: `worker-fast`; `worker-code` is retired and rejected; must match `^[A-Za-z0-9._:/-]{1,64}$`) |
+| `prompt` | Optional self-contained docs-only task prompt (or `-` to read from `stdin`) |
+| `--prompt-file` | Read the prompt from a UTF-8 file (`utf-8-sig` supported; mutually exclusive with `--stdin`) |
+| `--stdin` | Read the prompt from standard input (mutually exclusive with `--prompt-file`) |
 | `--temperature` | Sampling temperature between `0.0` and `2.0` (default: `0.2`) |
 | `--allow-secrets` | Bypass the pre-flight secret scanner |
 | `--timeout` | Request timeout in seconds (`>= 1`, overrides `BRAWN_TIMEOUT`) |

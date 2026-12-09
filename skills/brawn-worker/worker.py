@@ -16,6 +16,8 @@ from pathlib import Path
 
 DEFAULT_API_BASE = "http://127.0.0.1:4000/v1"
 DEFAULT_TIMEOUT = 120
+DEFAULT_ALIAS = "worker-fast"
+RETIRED_ALIASES = frozenset({"worker-code"})
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
@@ -48,11 +50,16 @@ LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def validate_alias(alias: str) -> str:
-    """Validate model alias format."""
+    """Validate model alias format and reject retired code-worker aliases."""
     cleaned = alias.strip()
     if not ALIAS_PATTERN.match(cleaned):
         raise ValueError(
             f"Invalid model alias '{alias}': must match ^[A-Za-z0-9._:/-]{{1,64}}$."
+        )
+    if cleaned.lower() in RETIRED_ALIASES:
+        raise ValueError(
+            f"Model alias '{cleaned}' is retired: Brawn worker is docs-only "
+            "(use 'worker-fast'); write all code and tests in Core/Hydrogen."
         )
     return cleaned
 
@@ -60,13 +67,13 @@ def validate_alias(alias: str) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the Brawn worker."""
     parser = argparse.ArgumentParser(
-        description="Send a self-contained generation task to a local Brawn gateway."
+        description="Send a self-contained docs-only generation task to a local Brawn gateway."
     )
     parser.add_argument(
         "alias",
         nargs="?",
-        default="worker-code",
-        help="Model alias configured on the gateway (e.g., worker-code, worker-fast)",
+        default=DEFAULT_ALIAS,
+        help=f"Docs-only model alias configured on the gateway (default: {DEFAULT_ALIAS})",
     )
     parser.add_argument(
         "prompt",
@@ -103,6 +110,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Request timeout in seconds (overrides BRAWN_TIMEOUT)",
     )
     args = parser.parse_intermixed_args(argv)
+    if args.prompt_file is not None and args.stdin:
+        parser.error("cannot combine --prompt-file and --stdin")
     if not (0.0 <= args.temperature <= 2.0):
         parser.error("--temperature must be between 0.0 and 2.0")
     if args.timeout is not None and args.timeout < 1:
@@ -248,18 +257,6 @@ def _is_loopback_host(hostname: str | None) -> bool:
     return lower in LOOPBACK_HOSTS or lower.startswith("127.")
 
 
-def _ensure_loopback_no_proxy() -> None:
-    existing = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
-    items = [item.strip() for item in existing.split(",") if item.strip()]
-    changed = False
-    for host in ("127.0.0.1", "localhost", "::1"):
-        if host not in items:
-            items.append(host)
-            changed = True
-    if changed:
-        os.environ["NO_PROXY"] = ",".join(items)
-
-
 def call_gateway_ex(req: urllib.request.Request, timeout: int) -> tuple[str, str | None]:
     """Execute gateway request and return (content, finish_reason)."""
     has_proxy = bool(
@@ -270,8 +267,6 @@ def call_gateway_ex(req: urllib.request.Request, timeout: int) -> tuple[str, str
     )
     parsed = urllib.parse.urlparse(req.full_url)
     is_loopback = _is_loopback_host(parsed.hostname)
-    if is_loopback:
-        _ensure_loopback_no_proxy()
 
     if parsed.hostname and (is_loopback or not has_proxy):
         port = parsed.port or (443 if parsed.scheme == "https" else 80)

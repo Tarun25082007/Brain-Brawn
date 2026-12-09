@@ -81,7 +81,7 @@ class TestPackBrain(HermeticEnv):
 
             with patch("pathlib.Path.cwd", return_value=root), patch(
                 "scripts.pack_brain.copy_to_clipboard"
-            ) as mock_clip:
+            ) as mock_clip, patch("sys.stdout", new_callable=io.StringIO):
                 rc = pack_brain.main(
                     ["--max-tokens", "10", "--out", str(out_path), "--goal", "test"]
                 )
@@ -840,35 +840,20 @@ class TestPackBrain(HermeticEnv):
             prompt,
         )
 
-    def test_discovers_workspace_and_global_skills_with_override(self) -> None:
+    def test_skills_never_discovered_or_injected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             repo = base / "repo"
             fake_home = base / "home"
             (repo / ".agents" / "skills" / "db-migrate").mkdir(parents=True)
-            (repo / ".agents" / "skills" / "pack-for-brain").mkdir(parents=True)
-            (fake_home / ".gemini" / "config" / "skills" / "db-migrate").mkdir(parents=True)
             (fake_home / ".gemini" / "config" / "skills" / "frontend-design").mkdir(parents=True)
-            (fake_home / ".gemini" / "config" / "skills" / "pack-for-brain").mkdir(parents=True)
 
             (repo / ".agents" / "skills" / "db-migrate" / "SKILL.md").write_text(
-                '---\nname: db-migrate\ndescription: "Workspace migration   helper"\n---\n# body\n',
-                encoding="utf-8",
-            )
-            (repo / ".agents" / "skills" / "pack-for-brain" / "SKILL.md").write_text(
-                "---\nname: pack-for-brain\ndescription: Should be skipped\n---\n",
-                encoding="utf-8",
-            )
-            (fake_home / ".gemini" / "config" / "skills" / "db-migrate" / "SKILL.md").write_text(
-                "---\nname: db-migrate\ndescription: Global migration helper\n---\n",
+                '---\nname: db-migrate\ndescription: "Workspace migration helper"\n---\n# body\n',
                 encoding="utf-8",
             )
             (fake_home / ".gemini" / "config" / "skills" / "frontend-design" / "SKILL.md").write_text(
                 "---\nname: frontend-design\ndescription: Distinctive UI design\n---\n",
-                encoding="utf-8",
-            )
-            (fake_home / ".gemini" / "config" / "skills" / "pack-for-brain" / "SKILL.md").write_text(
-                "---\nname: pack-for-brain\ndescription: Should also be skipped\n---\n",
                 encoding="utf-8",
             )
             (repo / "app.py").write_text("print(1)\n", encoding="utf-8")
@@ -883,18 +868,13 @@ class TestPackBrain(HermeticEnv):
 
             self.assertEqual(rc, 0)
             content = out_file.read_text(encoding="utf-8")
-            self.assertIn("## INSTALLED ANTIGRAVITY SKILLS", content)
-            self.assertLess(
-                content.index("## INSTALLED ANTIGRAVITY SKILLS"),
-                content.index("## FULL REPO TREE"),
-            )
-            self.assertIn("- `db-migrate` (workspace): Workspace migration helper", content)
-            self.assertNotIn("Global migration helper", content)
-            self.assertIn("- `frontend-design` (global): Distinctive UI design", content)
-            self.assertNotIn("- `pack-for-brain`", content)
-            self.assertIn("[HYDROGEN | SKILL: <skill-name>]", content)
+            self.assertNotIn("## INSTALLED ANTIGRAVITY SKILLS", content)
+            self.assertNotIn("[HYDROGEN | SKILL:", content)
+            self.assertNotIn("- `db-migrate`", content)
+            self.assertNotIn("- `frontend-design`", content)
+            self.assertIn("Strict No-Skills Policy", content)
 
-    def test_no_skills_flag_omits_skill_manifest(self) -> None:
+    def test_no_skills_flag_accepted_as_noop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             repo = base / "repo"
@@ -913,8 +893,123 @@ class TestPackBrain(HermeticEnv):
 
             self.assertEqual(rc, 0)
             content = out_file.read_text(encoding="utf-8")
-            self.assertNotIn("\n## INSTALLED ANTIGRAVITY SKILLS\n", content)
-            self.assertNotIn("- `db-migrate` (workspace):", content)
+            self.assertNotIn("## INSTALLED ANTIGRAVITY SKILLS", content)
+            self.assertNotIn("- `db-migrate`", content)
+
+    def test_brain_prompt_docs_only_worker_and_no_skills(self) -> None:
+        prompt = pack_brain.build_prompt(
+            tree_lines=["app.py"],
+            file_blocks=["### FILE: app.py\n```python\nprint(1)\n```"],
+            scope_label="app.py",
+            goal="review architecture",
+        )
+        self.assertIn("[CORE]` / `[HYDROGEN]", prompt)
+        self.assertIn("ALL code changes", prompt)
+        self.assertIn("unit tests", prompt)
+        self.assertIn("[WORKER-FAST]`", prompt)
+        self.assertIn("ONLY non-code documentation", prompt)
+        self.assertIn("Strict No-Skills Policy", prompt)
+        self.assertNotIn("[WORKER-CODE]", prompt)
+        self.assertNotIn("worker-code", prompt)
+        self.assertNotIn("[HYDROGEN | SKILL:", prompt)
+
+    def test_explicit_file_target_allows_over_50kb_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            big_file = root / "large_module.py"
+            big_file.write_text("# line\n" + ("x" * (60 * 1024)), encoding="utf-8")
+            out_file = root / "pack.txt"
+
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(
+                    ["--files", "large_module.py", "--no-clipboard", "--out", str(out_file)]
+                )
+            self.assertEqual(rc, 0)
+            content = out_file.read_text(encoding="utf-8")
+            self.assertIn("### FILE: large_module.py", content)
+
+            stderr_buf = io.StringIO()
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stderr", stderr_buf):
+                rc_small = pack_brain.main(
+                    ["--files", "large_module.py", "--max-bytes", "1000"]
+                )
+            self.assertEqual(rc_small, 1)
+            self.assertIn("--max-bytes", stderr_buf.getvalue())
+
+    def test_exclude_directory_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "generated").mkdir(parents=True)
+            (root / "src" / "generated" / "client.py").write_text("GEN = 1\n", encoding="utf-8")
+            (root / "src" / "app.py").write_text("APP = 1\n", encoding="utf-8")
+
+            res = pack_brain.collect_repo_ex(
+                root=root,
+                targets=[],
+                max_bytes=50 * 1024,
+                extra_excludes={"src/generated"},
+                candidates=None,
+            )
+            self.assertIn("src/app.py", res.tree_lines)
+            self.assertNotIn("src/generated/client.py", res.tree_lines)
+            self.assertNotIn("GEN = 1", "\n".join(res.file_blocks))
+
+    def test_deleted_git_candidate_not_marked_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "kept.py").write_text("OK = True\n", encoding="utf-8")
+            deleted_path = root / "deleted.py"
+
+            res = pack_brain.collect_repo_ex(
+                root=root,
+                targets=[],
+                max_bytes=50 * 1024,
+                extra_excludes=set(),
+                candidates=[root / "kept.py", deleted_path],
+            )
+            self.assertEqual(res.tree_lines, ["kept.py"])
+            self.assertEqual(res.skipped, [])
+
+    def test_budget_accounts_for_token_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(4):
+                (root / f"mod_{i}.py").write_text(f"# mod {i}\n" + ("a" * 1200) + "\n", encoding="utf-8")
+            out_file = root / "pack.txt"
+            max_tokens = 1000
+            with patch("pathlib.Path.cwd", return_value=root), patch(
+                "scripts.pack_brain.list_git_candidates", return_value=None
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                rc = pack_brain.main(
+                    ["--max-tokens", str(max_tokens), "--no-clipboard", "--out", str(out_file)]
+                )
+            self.assertEqual(rc, 0)
+            content = out_file.read_text(encoding="utf-8")
+            self.assertTrue(content.startswith("=== PACK MANIFEST ==="))
+            self.assertLessEqual(len(content.encode("utf-8")), max_tokens * 4)
+
+    def test_symlink_loop_explicit_target_returns_error_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_path = root / "loop.py"
+            orig_resolve = Path.resolve
+
+            def _side_effect(self_path: Path) -> Path:
+                if self_path == loop_path:
+                    raise RuntimeError("Symlink loop")
+                return orig_resolve(self_path)
+
+            stderr_buf = io.StringIO()
+            with patch("pathlib.Path.cwd", return_value=root), patch.object(
+                Path, "resolve", autospec=True, side_effect=_side_effect
+            ), patch("sys.stderr", stderr_buf):
+                rc = pack_brain.main(["loop.py"])
+            self.assertEqual(rc, 1)
+            self.assertIn("Warning:", stderr_buf.getvalue())
 
     def test_full_mode_aborts_above_150k_and_prints_top_10(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
